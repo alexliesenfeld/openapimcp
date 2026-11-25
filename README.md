@@ -79,6 +79,26 @@ mcpHandler, err := goapitomcp.NewHandlerFromFile(ctx, "openapi.yaml", goapitomcp
 Path patterns support `*` within a path segment and OpenAPI-style `{param}`
 segments.
 
+`ExcludeNonJSONResponses` removes operations whose successful response has
+content but no JSON media type, such as file downloads, which an agent cannot
+read as text.
+
+## Tool Descriptions
+
+Each tool's description ends with documentation of the response fields. For a
+model with a limited context, `SkipResponseDocumentation` leaves it out; the
+tool's output schema still describes the response:
+
+```go
+mcpServer, err := goapitomcp.NewServerFromFile(ctx, "openapi.yaml", goapitomcp.Config{
+    SkipResponseDocumentation: true,
+})
+```
+
+Tool input and output schemas are self-contained: references to schemas of the
+OpenAPI document are inlined, and a schema that contains itself is cut off
+where it repeats.
+
 ## CORS
 
 `NewHandler` returns the raw MCP handler. Applications can keep using their
@@ -96,7 +116,7 @@ mux.Handle("/mcp", goapitomcp.WithCORS(mcpHandler, goapitomcp.CORSOptions{
 - Standard `http.Handler` and `*mcp.Server` constructors, including file and `fs.FS` helpers.
 - OpenAPI 3.0 and 3.1 support.
 - Local multi-file `$ref` support with `SpecBaseURI`, `RefRoot`, and embedded `fs.FS` specs.
-- Operation filtering by path, wildcard path pattern, operation ID, method, tag, and `x-internal`.
+- Operation filtering by path, wildcard path pattern, operation ID, method, tag, `x-internal`, and non-JSON responses.
 - Path, query, header, cookie, JSON body, and form body request mapping.
 - Tool-name prefixing, response-derived output schemas, structured MCP results, and response field documentation for agents.
 - Explicit forwarding of selected inbound MCP request headers to upstream API requests.

@@ -62,6 +62,23 @@ func buildResponseDocumentation(operation *openapi3.Operation) string {
 	return strings.TrimSpace(b.String())
 }
 
+// hasNonJSONSuccessResponse reports whether a successful response of the
+// operation has content but no JSON media type, such as a file download.
+func hasNonJSONSuccessResponse(operation *openapi3.Operation) bool {
+	if operation == nil || operation.Responses == nil {
+		return false
+	}
+	for status, ref := range operation.Responses.Map() {
+		if !strings.HasPrefix(status, "2") || ref == nil || ref.Value == nil || len(ref.Value.Content) == 0 {
+			continue
+		}
+		if _, media := selectJSONMediaType(ref.Value.Content); media == nil {
+			return true
+		}
+	}
+	return false
+}
+
 type successResponseInfo struct {
 	status    string
 	mediaType string

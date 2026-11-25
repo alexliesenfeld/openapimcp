@@ -82,13 +82,17 @@ func buildParameterGroupSchema(params []Parameter, group string) (map[string]any
 	if len(properties) == 0 {
 		return nil, nil, false
 	}
-	slices.Sort(required)
-	return map[string]any{
+	schema := map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
 		"properties":           properties,
-		"required":             required,
-	}, required, true
+	}
+	// An empty list would encode as null, which is not valid JSON Schema.
+	if len(required) > 0 {
+		slices.Sort(required)
+		schema["required"] = required
+	}
+	return schema, required, true
 }
 
 func cloneSchemaMap(in map[string]any) map[string]any {

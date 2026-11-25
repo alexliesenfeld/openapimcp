@@ -27,8 +27,13 @@ type Config struct {
 	ForwardHeaders      []string
 	UseSecurityDefaults bool
 	SkipValidation      bool
-	BeforeRequest       func(context.Context, OperationContext, *http.Request) error
-	Logger              *slog.Logger
+	// SkipResponseDocumentation leaves the response field documentation out of
+	// tool descriptions. The output schema still describes the response. Use it
+	// when the tools go to a model whose context is limited: the documentation
+	// is often most of a description's length.
+	SkipResponseDocumentation bool
+	BeforeRequest             func(context.Context, OperationContext, *http.Request) error
+	Logger                    *slog.Logger
 }
 
 type forwardedHeadersContextKey struct{}
@@ -39,12 +44,17 @@ type forwardedHeadersContextKey struct{}
 // an operation must match it to remain visible. Exclude fields are evaluated
 // afterward and can still remove matching operations.
 type OperationFilter struct {
-	ExcludeInternal     bool
-	ExcludePaths        []string
-	ExcludePathPatterns []string
-	ExcludeOperationIDs []string
-	ExcludeMethods      []string
-	ExcludeTags         []string
+	ExcludeInternal bool
+	// ExcludeNonJSONResponses removes operations whose successful response has
+	// content but no JSON media type, such as file downloads. Like
+	// ExcludeInternal, it needs the operation itself and is applied while the
+	// catalog is built, not by Allows.
+	ExcludeNonJSONResponses bool
+	ExcludePaths            []string
+	ExcludePathPatterns     []string
+	ExcludeOperationIDs     []string
+	ExcludeMethods          []string
+	ExcludeTags             []string
 
 	IncludeOnlyPaths        []string
 	IncludeOnlyPathPatterns []string

@@ -112,7 +112,7 @@ func LoadCatalog(ctx context.Context, cfg Config) (*Catalog, error) {
 				if !operationFilterAllows(cfg.Filter, method, pathName, operation) {
 					continue
 				}
-				op, err := buildOperation(pathName, method, pathItem, operation, doc.Security, cfg.ToolNamePrefix, usedNames)
+				op, err := buildOperation(pathName, method, pathItem, operation, doc.Security, cfg.ToolNamePrefix, usedNames, cfg.SkipResponseDocumentation)
 				if err != nil {
 					return nil, err
 				}
@@ -135,6 +135,9 @@ func operationFilterAllows(filter *OperationFilter, method string, pathName stri
 		return false
 	}
 	if filter != nil && filter.ExcludeInternal && isTrueExtension(operation.Extensions["x-internal"]) {
+		return false
+	}
+	if filter != nil && filter.ExcludeNonJSONResponses && hasNonJSONSuccessResponse(operation) {
 		return false
 	}
 	return filter.Allows(method, pathName, operation.OperationID, operation.Tags)
@@ -268,17 +271,22 @@ func sortedResponseKeys(responses *openapi3.Responses) []string {
 	return keys
 }
 
-func buildOperation(pathName string, method string, pathItem *openapi3.PathItem, operation *openapi3.Operation, rootSecurity openapi3.SecurityRequirements, toolNamePrefix string, usedNames map[string]int) (*Operation, error) {
+func buildOperation(pathName string, method string, pathItem *openapi3.PathItem, operation *openapi3.Operation, rootSecurity openapi3.SecurityRequirements, toolNamePrefix string, usedNames map[string]int, skipResponseDocumentation bool) (*Operation, error) {
 	params := mergeParameters(pathItem.Parameters, operation.Parameters)
 	requestBody := buildRequestBody(operation.RequestBody)
 	security := effectiveSecurity(operation, rootSecurity)
 	responseDocumentation := buildResponseDocumentation(operation)
 	toolName := uniqueToolName(operation.OperationID, method, pathName, toolNamePrefix, usedNames)
 
+	descriptionDocumentation := responseDocumentation
+	if skipResponseDocumentation {
+		descriptionDocumentation = ""
+	}
+
 	op := &Operation{
 		ToolName:              toolName,
 		Title:                 operation.Summary,
-		Description:           buildDescription(method, pathName, operation, security, requestBody, responseDocumentation),
+		Description:           buildDescription(method, pathName, operation, security, requestBody, descriptionDocumentation),
 		Method:                strings.ToUpper(method),
 		Path:                  pathName,
 		OperationID:           operation.OperationID,
@@ -531,11 +539,15 @@ func cloneURL(u *url.URL) *url.URL {
 	return &c
 }
 
+// schemaRefToMap converts a schema to the JSON Schema of a tool. References to
+// other schemas of the OpenAPI document are inlined: a tool's schema stands on
+// its own, so a "$ref" into the document would point to nothing.
 func schemaRefToMap(ref *openapi3.SchemaRef) map[string]any {
-	if ref == nil || ref.Value == nil {
+	inlined := inlineSchemaRef(ref, map[*openapi3.Schema]bool{})
+	if inlined == nil || inlined.Value == nil {
 		return map[string]any{}
 	}
-	data, err := json.Marshal(ref.Value)
+	data, err := json.Marshal(inlined.Value)
 	if err != nil {
 		return map[string]any{}
 	}
@@ -544,4 +556,47 @@ func schemaRefToMap(ref *openapi3.SchemaRef) map[string]any {
 		return map[string]any{}
 	}
 	return out
+}
+
+// inlineSchemaRef returns a copy of the schema in which every reference is
+// replaced by the schema it refers to. A schema that contains itself becomes an
+// open schema where it repeats, which keeps the copy finite. The discriminator
+// is left out: its mapping names schemas of the document.
+func inlineSchemaRef(ref *openapi3.SchemaRef, visiting map[*openapi3.Schema]bool) *openapi3.SchemaRef {
+	if ref == nil {
+		return nil
+	}
+	if ref.Value == nil || visiting[ref.Value] {
+		return &openapi3.SchemaRef{Value: &openapi3.Schema{}}
+	}
+	visiting[ref.Value] = true
+	defer delete(visiting, ref.Value)
+
+	schema := *ref.Value
+	schema.OneOf = inlineSchemaRefs(schema.OneOf, visiting)
+	schema.AnyOf = inlineSchemaRefs(schema.AnyOf, visiting)
+	schema.AllOf = inlineSchemaRefs(schema.AllOf, visiting)
+	schema.Not = inlineSchemaRef(schema.Not, visiting)
+	schema.Items = inlineSchemaRef(schema.Items, visiting)
+	schema.AdditionalProperties.Schema = inlineSchemaRef(schema.AdditionalProperties.Schema, visiting)
+	schema.Discriminator = nil
+	if schema.Properties != nil {
+		properties := make(openapi3.Schemas, len(schema.Properties))
+		for name, property := range schema.Properties {
+			properties[name] = inlineSchemaRef(property, visiting)
+		}
+		schema.Properties = properties
+	}
+	return &openapi3.SchemaRef{Value: &schema}
+}
+
+func inlineSchemaRefs(refs openapi3.SchemaRefs, visiting map[*openapi3.Schema]bool) openapi3.SchemaRefs {
+	if refs == nil {
+		return nil
+	}
+	inlined := make(openapi3.SchemaRefs, 0, len(refs))
+	for _, ref := range refs {
+		inlined = append(inlined, inlineSchemaRef(ref, visiting))
+	}
+	return inlined
 }
