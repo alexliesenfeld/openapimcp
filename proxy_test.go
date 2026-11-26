@@ -300,6 +300,79 @@ paths:
 	}
 }
 
+func TestCallOperationRefusesArgumentsTheToolDoesNotTake(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+	}))
+	defer backend.Close()
+
+	spec := `
+openapi: 3.0.3
+info:
+  title: Runtime API
+  version: 1.0.0
+paths:
+  /pets/{petId}/visits:
+    get:
+      operationId: listVisits
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: ok
+`
+	catalog, err := LoadCatalog(context.Background(), Config{
+		Spec:    strings.NewReader(spec),
+		BaseURL: mustParseURL(t, backend.URL),
+	})
+	if err != nil {
+		t.Fatalf("LoadCatalog() error = %v", err)
+	}
+	op := findOperation(t, catalog, "GET", "/pets/{petId}/visits")
+
+	for _, tt := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "parameter outside its group",
+			args: map[string]any{"path": map[string]any{"petId": "p1"}, "search": "Milo"},
+			want: `"search" is a query parameter: pass it inside "query", as {"query": {"search": ...}}`,
+		},
+		{
+			name: "unknown parameter in a group",
+			args: map[string]any{"path": map[string]any{"petId": "p1"}, "query": map[string]any{"serch": "Milo"}},
+			want: `unknown query parameter "serch": the query parameters of this tool are search, limit`,
+		},
+		{
+			name: "unknown argument",
+			args: map[string]any{"path": map[string]any{"petId": "p1"}, "filter": "Milo"},
+			want: `unknown argument "filter": this tool takes path, query`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := catalog.callOperation(context.Background(), op, callRequest(tt.args))
+			if err != nil {
+				t.Fatalf("callOperation() protocol error = %v", err)
+			}
+			assertToolErrorContains(t, result, tt.want)
+		})
+	}
+}
+
 func TestRequestBodyEdgeCases(t *testing.T) {
 	spec := `
 openapi: 3.0.3

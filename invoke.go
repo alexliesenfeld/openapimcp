@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -28,6 +29,10 @@ type toolPayload struct {
 func (c *Catalog) callOperation(ctx context.Context, op *Operation, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args, err := decodeArguments(req)
 	if err != nil {
+		return toolError(0, "text/plain", err.Error()), nil
+	}
+
+	if err := checkArgumentNames(op, args); err != nil {
 		return toolError(0, "text/plain", err.Error()), nil
 	}
 
@@ -209,6 +214,54 @@ func setJoinedPath(u *url.URL, operationRawPath string) {
 	}
 	u.Path = rawPath
 	u.RawPath = ""
+}
+
+// checkArgumentNames refuses arguments the tool does not take. Without it, a parameter passed outside its group, such
+// as {"search": "x"} instead of {"query": {"search": "x"}}, would be dropped silently and the operation would run
+// without it. The error says where the argument belongs, so a model calling the tool can correct itself.
+func checkArgumentNames(op *Operation, args map[string]any) error {
+	groups := make(map[string][]string)
+	for _, param := range op.Parameters {
+		groups[param.In] = append(groups[param.In], param.Name)
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(args)) {
+		if name == "body" && op.RequestBody != nil {
+			continue
+		}
+
+		names, isGroup := groups[name]
+		if !isGroup {
+			for _, in := range slices.Sorted(maps.Keys(groups)) {
+				if slices.Contains(groups[in], name) {
+					return fmt.Errorf("%q is a %s parameter: pass it inside %q, as {%q: {%q: ...}}", name, in, in, in, name)
+				}
+			}
+
+			return fmt.Errorf("unknown argument %q: this tool takes %s", name, describeArguments(op, groups))
+		}
+
+		// argumentGroup reports a group that is not an object.
+		group, _ := args[name].(map[string]any)
+		for _, param := range slices.Sorted(maps.Keys(group)) {
+			if !slices.Contains(names, param) {
+				return fmt.Errorf("unknown %s parameter %q: the %s parameters of this tool are %s", name, param, name, strings.Join(names, ", "))
+			}
+		}
+	}
+
+	return nil
+}
+
+func describeArguments(op *Operation, groups map[string][]string) string {
+	names := slices.Sorted(maps.Keys(groups))
+	if op.RequestBody != nil {
+		names = append(names, "body")
+	}
+	if len(names) == 0 {
+		return "no arguments"
+	}
+	return strings.Join(names, ", ")
 }
 
 func argumentGroup(args map[string]any, name string) (map[string]any, bool, error) {

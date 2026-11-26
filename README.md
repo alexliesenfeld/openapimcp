@@ -117,7 +117,8 @@ mux.Handle("/mcp", goapitomcp.WithCORS(mcpHandler, goapitomcp.CORSOptions{
 - OpenAPI 3.0 and 3.1 support.
 - Local multi-file `$ref` support with `SpecBaseURI`, `RefRoot`, and embedded `fs.FS` specs.
 - Operation filtering by path, wildcard path pattern, operation ID, method, tag, `x-internal`, and non-JSON responses.
-- Path, query, header, cookie, JSON body, and form body request mapping.
+- Path, query, header, cookie, JSON body, and form body request mapping. Arguments the tool does not take are refused
+  with an error that says where they belong, such as `{"query": {"search": ...}}` for a top-level `search`.
 - Tool-name prefixing, response-derived output schemas, structured MCP results, and response field documentation for agents.
 - Explicit forwarding of selected inbound MCP request headers to upstream API requests.
 - OpenAPI security scheme metadata plus opt-in default credential application.
