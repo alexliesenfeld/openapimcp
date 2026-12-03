@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path"
@@ -112,7 +113,7 @@ func LoadCatalog(ctx context.Context, cfg Config) (*Catalog, error) {
 				if !operationFilterAllows(cfg.Filter, method, pathName, operation) {
 					continue
 				}
-				op, err := buildOperation(pathName, method, pathItem, operation, doc.Security, cfg.ToolNamePrefix, usedNames, cfg.SkipResponseDocumentation)
+				op, err := buildOperation(pathName, method, pathItem, operation, doc.Security, cfg.ToolNamePrefix, usedNames, cfg.SkipResponseDocumentation, cfg.SkipSchemaExtensions)
 				if err != nil {
 					return nil, err
 				}
@@ -271,9 +272,9 @@ func sortedResponseKeys(responses *openapi3.Responses) []string {
 	return keys
 }
 
-func buildOperation(pathName string, method string, pathItem *openapi3.PathItem, operation *openapi3.Operation, rootSecurity openapi3.SecurityRequirements, toolNamePrefix string, usedNames map[string]int, skipResponseDocumentation bool) (*Operation, error) {
-	params := mergeParameters(pathItem.Parameters, operation.Parameters)
-	requestBody := buildRequestBody(operation.RequestBody)
+func buildOperation(pathName string, method string, pathItem *openapi3.PathItem, operation *openapi3.Operation, rootSecurity openapi3.SecurityRequirements, toolNamePrefix string, usedNames map[string]int, skipResponseDocumentation bool, skipSchemaExtensions bool) (*Operation, error) {
+	params := mergeParameters(pathItem.Parameters, operation.Parameters, skipSchemaExtensions)
+	requestBody := buildRequestBody(operation.RequestBody, skipSchemaExtensions)
 	security := effectiveSecurity(operation, rootSecurity)
 	responseDocumentation := buildResponseDocumentation(operation)
 	toolName := uniqueToolName(operation.OperationID, method, pathName, toolNamePrefix, usedNames)
@@ -292,7 +293,7 @@ func buildOperation(pathName string, method string, pathItem *openapi3.PathItem,
 		OperationID:           operation.OperationID,
 		Parameters:            params,
 		RequestBody:           requestBody,
-		OutputSchema:          buildOutputSchema(operation),
+		OutputSchema:          buildOutputSchema(operation, skipSchemaExtensions),
 		ResponseDocumentation: responseDocumentation,
 		Security:              security,
 	}
@@ -300,7 +301,7 @@ func buildOperation(pathName string, method string, pathItem *openapi3.PathItem,
 	return op, nil
 }
 
-func mergeParameters(pathParams openapi3.Parameters, operationParams openapi3.Parameters) []Parameter {
+func mergeParameters(pathParams openapi3.Parameters, operationParams openapi3.Parameters, skipSchemaExtensions bool) []Parameter {
 	type keyed struct {
 		in   string
 		name string
@@ -324,7 +325,7 @@ func mergeParameters(pathParams openapi3.Parameters, operationParams openapi3.Pa
 			Required:    p.Required || p.In == openapi3.ParameterInPath,
 			Style:       defaultStyle(p),
 			Explode:     defaultExplode(p),
-			Schema:      schemaRefToMap(p.Schema),
+			Schema:      schemaRefToMap(p.Schema, skipSchemaExtensions),
 		}
 	}
 	for _, ref := range pathParams {
@@ -364,7 +365,7 @@ func defaultExplode(p *openapi3.Parameter) bool {
 	return defaultStyle(p) == "form"
 }
 
-func buildRequestBody(ref *openapi3.RequestBodyRef) *RequestBody {
+func buildRequestBody(ref *openapi3.RequestBodyRef, skipSchemaExtensions bool) *RequestBody {
 	if ref == nil || ref.Value == nil {
 		return nil
 	}
@@ -376,7 +377,7 @@ func buildRequestBody(ref *openapi3.RequestBodyRef) *RequestBody {
 		Description: body.Description,
 	}
 	if media != nil {
-		rb.Schema = schemaRefToMap(media.Schema)
+		rb.Schema = schemaRefToMap(media.Schema, skipSchemaExtensions)
 	}
 	return rb
 }
@@ -541,9 +542,10 @@ func cloneURL(u *url.URL) *url.URL {
 
 // schemaRefToMap converts a schema to the JSON Schema of a tool. References to
 // other schemas of the OpenAPI document are inlined: a tool's schema stands on
-// its own, so a "$ref" into the document would point to nothing.
-func schemaRefToMap(ref *openapi3.SchemaRef) map[string]any {
-	inlined := inlineSchemaRef(ref, map[*openapi3.Schema]bool{})
+// its own, so a "$ref" into the document would point to nothing. With
+// skipExtensions, the "x-" keywords of every schema in it are left out.
+func schemaRefToMap(ref *openapi3.SchemaRef, skipExtensions bool) map[string]any {
+	inlined := inlineSchemaRef(ref, map[*openapi3.Schema]bool{}, skipExtensions)
 	if inlined == nil || inlined.Value == nil {
 		return map[string]any{}
 	}
@@ -562,7 +564,7 @@ func schemaRefToMap(ref *openapi3.SchemaRef) map[string]any {
 // replaced by the schema it refers to. A schema that contains itself becomes an
 // open schema where it repeats, which keeps the copy finite. The discriminator
 // is left out: its mapping names schemas of the document.
-func inlineSchemaRef(ref *openapi3.SchemaRef, visiting map[*openapi3.Schema]bool) *openapi3.SchemaRef {
+func inlineSchemaRef(ref *openapi3.SchemaRef, visiting map[*openapi3.Schema]bool, skipExtensions bool) *openapi3.SchemaRef {
 	if ref == nil {
 		return nil
 	}
@@ -573,30 +575,39 @@ func inlineSchemaRef(ref *openapi3.SchemaRef, visiting map[*openapi3.Schema]bool
 	defer delete(visiting, ref.Value)
 
 	schema := *ref.Value
-	schema.OneOf = inlineSchemaRefs(schema.OneOf, visiting)
-	schema.AnyOf = inlineSchemaRefs(schema.AnyOf, visiting)
-	schema.AllOf = inlineSchemaRefs(schema.AllOf, visiting)
-	schema.Not = inlineSchemaRef(schema.Not, visiting)
-	schema.Items = inlineSchemaRef(schema.Items, visiting)
-	schema.AdditionalProperties.Schema = inlineSchemaRef(schema.AdditionalProperties.Schema, visiting)
+	schema.OneOf = inlineSchemaRefs(schema.OneOf, visiting, skipExtensions)
+	schema.AnyOf = inlineSchemaRefs(schema.AnyOf, visiting, skipExtensions)
+	schema.AllOf = inlineSchemaRefs(schema.AllOf, visiting, skipExtensions)
+	schema.Not = inlineSchemaRef(schema.Not, visiting, skipExtensions)
+	schema.Items = inlineSchemaRef(schema.Items, visiting, skipExtensions)
+	schema.AdditionalProperties.Schema = inlineSchemaRef(schema.AdditionalProperties.Schema, visiting, skipExtensions)
 	schema.Discriminator = nil
+	// The copy shares its extensions with the document, so they are cloned
+	// before any is deleted. Keywords kin-openapi does not know are kept in the
+	// same map; only those starting with "x-" are extensions.
+	if skipExtensions {
+		schema.Extensions = maps.Clone(schema.Extensions)
+		maps.DeleteFunc(schema.Extensions, func(key string, _ any) bool {
+			return strings.HasPrefix(key, "x-")
+		})
+	}
 	if schema.Properties != nil {
 		properties := make(openapi3.Schemas, len(schema.Properties))
 		for name, property := range schema.Properties {
-			properties[name] = inlineSchemaRef(property, visiting)
+			properties[name] = inlineSchemaRef(property, visiting, skipExtensions)
 		}
 		schema.Properties = properties
 	}
 	return &openapi3.SchemaRef{Value: &schema}
 }
 
-func inlineSchemaRefs(refs openapi3.SchemaRefs, visiting map[*openapi3.Schema]bool) openapi3.SchemaRefs {
+func inlineSchemaRefs(refs openapi3.SchemaRefs, visiting map[*openapi3.Schema]bool, skipExtensions bool) openapi3.SchemaRefs {
 	if refs == nil {
 		return nil
 	}
 	inlined := make(openapi3.SchemaRefs, 0, len(refs))
 	for _, ref := range refs {
-		inlined = append(inlined, inlineSchemaRef(ref, visiting))
+		inlined = append(inlined, inlineSchemaRef(ref, visiting, skipExtensions))
 	}
 	return inlined
 }

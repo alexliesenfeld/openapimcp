@@ -8,7 +8,7 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
-func buildOutputSchema(operation *openapi3.Operation) map[string]any {
+func buildOutputSchema(operation *openapi3.Operation, skipSchemaExtensions bool) map[string]any {
 	responseInfo := selectSuccessResponse(operation)
 	bodySchema := map[string]any{}
 	description := ""
@@ -16,7 +16,7 @@ func buildOutputSchema(operation *openapi3.Operation) map[string]any {
 		description = *responseInfo.response.Description
 	}
 	if responseInfo.media != nil && responseInfo.media.Schema != nil {
-		bodySchema = schemaRefToMap(responseInfo.media.Schema)
+		bodySchema = schemaRefToMap(responseInfo.media.Schema, skipSchemaExtensions)
 	}
 
 	schema := map[string]any{

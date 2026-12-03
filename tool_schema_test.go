@@ -120,6 +120,84 @@ func TestLoadCatalogSkipsResponseDocumentation(t *testing.T) {
 	}
 }
 
+const schemaExtensionSpec = `
+openapi: 3.0.3
+info:
+  title: Extension API
+  version: 1.0.0
+components:
+  schemas:
+    Status:
+      type: string
+      enum: [open, closed]
+      x-enumDescriptions:
+        open: The ticket waits for work.
+        closed: The ticket is done.
+paths:
+  /tickets:
+    post:
+      operationId: createTicket
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/Status'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                x-label:
+                  type: string
+                status:
+                  $ref: '#/components/schemas/Status'
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    $ref: '#/components/schemas/Status'
+`
+
+// Without the option, a schema's extensions reach the tool. With it, they are
+// left out of the input and output schemas at any depth, while the enum and a
+// property whose name starts with "x-" stay.
+func TestLoadCatalogSkipsSchemaExtensions(t *testing.T) {
+	for _, skip := range []bool{false, true} {
+		catalog, err := LoadCatalog(context.Background(), Config{
+			Spec:                 strings.NewReader(schemaExtensionSpec),
+			SkipSchemaExtensions: skip,
+		})
+		if err != nil {
+			t.Fatalf("LoadCatalog() error = %v", err)
+		}
+
+		op := findOperation(t, catalog, "POST", "/tickets")
+		for name, schema := range map[string]map[string]any{"input": op.InputSchema, "output": op.OutputSchema} {
+			data, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatalf("marshal %s schema: %v", name, err)
+			}
+			if got := strings.Contains(string(data), `"x-enumDescriptions"`); got == skip {
+				t.Fatalf("SkipSchemaExtensions=%v: %s schema has x-enumDescriptions = %v: %s", skip, name, got, data)
+			}
+			if !strings.Contains(string(data), `"enum":["open","closed"]`) {
+				t.Fatalf("SkipSchemaExtensions=%v: %s schema lost the enum: %s", skip, name, data)
+			}
+		}
+
+		body := op.InputSchema["properties"].(map[string]any)["body"].(map[string]any)
+		if _, ok := body["properties"].(map[string]any)["x-label"]; !ok {
+			t.Fatalf("SkipSchemaExtensions=%v: body properties = %#v, want x-label kept", skip, body["properties"])
+		}
+	}
+}
+
 func TestLoadCatalogExcludesNonJSONResponses(t *testing.T) {
 	catalog, err := LoadCatalog(context.Background(), Config{
 		Spec:   strings.NewReader(toolSchemaSpec),

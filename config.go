@@ -32,8 +32,17 @@ type Config struct {
 	// when the tools go to a model whose context is limited: the documentation
 	// is often most of a description's length.
 	SkipResponseDocumentation bool
-	BeforeRequest             func(context.Context, OperationContext, *http.Request) error
-	Logger                    *slog.Logger
+	// SkipSchemaExtensions leaves OpenAPI's specification extensions, the
+	// "x-" keywords such as x-enumDescriptions, out of the tools' input and
+	// output schemas. They are not JSON Schema, and an extension that describes
+	// each value of a long enum can be most of a schema's length. Use it when
+	// the tools go to a model whose context is limited. Like the inlining of
+	// references, it reaches the subschemas of the keywords kin-openapi knows,
+	// those of OpenAPI 3.0; a subschema under a keyword only OpenAPI 3.1 has,
+	// such as patternProperties, keeps its extensions.
+	SkipSchemaExtensions bool
+	BeforeRequest        func(context.Context, OperationContext, *http.Request) error
+	Logger               *slog.Logger
 }
 
 type forwardedHeadersContextKey struct{}

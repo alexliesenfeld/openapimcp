@@ -99,6 +99,14 @@ Tool input and output schemas are self-contained: references to schemas of the
 OpenAPI document are inlined, and a schema that contains itself is cut off
 where it repeats.
 
+The schemas keep the OpenAPI specification extensions of the document, the
+`x-` keywords. They are not JSON Schema, and one that describes each value of a
+long enum, such as `x-enumDescriptions`, can be most of a schema's length.
+`SkipSchemaExtensions` leaves them out of the input and output schemas. Like
+the inlining of references, it reaches the subschemas of OpenAPI 3.0's keywords;
+a subschema under a keyword only OpenAPI 3.1 has, such as `patternProperties`,
+keeps its extensions.
+
 ## CORS
 
 `NewHandler` returns the raw MCP handler. Applications can keep using their
