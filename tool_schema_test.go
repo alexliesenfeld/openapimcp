@@ -29,6 +29,7 @@ components:
 paths:
   /tickets:
     get:
+      x-mcp: {tool: true}
       operationId: listTickets
       parameters:
         - name: status
@@ -49,6 +50,7 @@ paths:
                     $ref: '#/components/schemas/Node'
   /files/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: downloadFile
       parameters:
         - name: id
@@ -86,7 +88,7 @@ func TestLoadCatalogBuildsSelfContainedToolSchemas(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal %s schema: %v", name, err)
 		}
-		if strings.Contains(string(data), `"$ref"`) {
+		if strings.Contains(string(data), "#/components/") {
 			t.Fatalf("%s schema keeps a reference into the document: %s", name, data)
 		}
 		if strings.Contains(string(data), `"required":null`) {
@@ -136,6 +138,7 @@ components:
 paths:
   /tickets:
     post:
+      x-mcp: {tool: true}
       operationId: createTicket
       parameters:
         - name: status

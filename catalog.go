@@ -4,67 +4,113 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"maps"
 	"net/url"
-	"os"
-	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/getkin/kin-openapi/routers"
 )
 
 const maxToolNameLength = 128
 
+// Catalog is the parsed runtime representation used to build MCP tools.
+type Catalog struct {
+	Name            string
+	Version         string
+	BaseURL         *url.URL
+	OpenAPI         string
+	Operations      []*Operation
+	SecuritySchemes []SecurityScheme
+	dispatch        upstreamDispatch
+	specServers     []string
+	cfg             Config
+}
+
+// Operation is one OpenAPI operation exposed as one MCP tool.
+type Operation struct {
+	excludedParameters    openapi3.Parameters
+	serverOverride        *url.URL
+	hasServerOverride     bool
+	contracts             toolContracts
+	route                 routers.Route
+	responseLimit         int64
+	removedProperties     removedProperties
+	restRequest           *Operation
+	ToolName              string
+	Title                 string
+	Description           string
+	Method                string
+	Path                  string
+	OperationID           string
+	InputSchema           map[string]any
+	OutputSchema          map[string]any
+	ResponseDocumentation string
+	Parameters            []Parameter
+	RequestBody           *RequestBody
+	Security              []SecurityRequirement
+}
+
+// Parameter describes one OpenAPI operation parameter after path-level and
+// operation-level parameters have been merged.
+type Parameter struct {
+	Name             string
+	In               string
+	Description      string
+	Required         bool
+	Style            string
+	Explode          bool
+	Schema           map[string]any
+	validationSchema *openapi3.SchemaRef
+	contentType      string
+	allowReserved    bool
+}
+
+// RequestBody describes the request media type and schema selected for a tool.
+type RequestBody struct {
+	Required    bool
+	MediaType   string
+	Description string
+	Schema      map[string]any
+	media       openapi3.MediaType
+}
+
 // LoadCatalog parses the configured OpenAPI document and builds the dynamic
 // operation catalog used by the MCP server.
 func LoadCatalog(ctx context.Context, cfg Config) (*Catalog, error) {
-	if cfg.Spec == nil {
-		return nil, errors.New("Spec is required")
-	}
-	data, err := io.ReadAll(cfg.Spec)
+	source, err := loadOpenAPIDocument(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("read OpenAPI spec: %w", err)
+		return nil, err
 	}
-
-	loader := openapi3.NewLoader()
-	loader.Context = ctx
-
-	if cfg.RefFS != nil {
-		loader.IsExternalRefsAllowed = true
-		loader.ReadFromURIFunc = fsRefReader(cfg.RefFS, fsRefRoot(cfg.SpecBaseURI))
-	} else if cfg.SpecBaseURI != nil {
-		refRoot, err := resolveRefRoot(cfg)
-		if err != nil {
-			return nil, err
+	catalog := newCatalog(cfg, source.spec)
+	builder := operationBuilder{
+		source:    source,
+		cfg:       cfg,
+		format:    toolSchemaFormat{openapi30: source.spec.IsOpenAPI30(), skipExtensions: cfg.SkipSchemaExtensions},
+		usedNames: make(map[string]int),
+	}
+	for _, path := range source.spec.Paths.Keys() {
+		item := source.spec.Paths.Value(path)
+		if item == nil {
+			continue
 		}
-		loader.IsExternalRefsAllowed = true
-		loader.ReadFromURIFunc = guardedRefReader(refRoot)
-	}
-
-	location := cfg.SpecBaseURI
-	if location == nil {
-		location = &url.URL{Path: "openapi.yaml"}
-	}
-	doc, err := loader.LoadFromDataWithPath(data, location)
-	if err != nil {
-		return nil, fmt.Errorf("load OpenAPI spec: %w", err)
-	}
-	if !supportedOpenAPIVersion(doc.OpenAPI) {
-		return nil, fmt.Errorf("unsupported OpenAPI version %q: only 3.0.x and 3.1.x are supported", doc.OpenAPI)
-	}
-	if !cfg.SkipValidation {
-		if err := doc.Validate(loader.Context); err != nil {
-			return nil, fmt.Errorf("validate OpenAPI spec: %w", err)
+		operations := item.Operations()
+		for _, method := range slices.Sorted(maps.Keys(operations)) {
+			op, err := builder.build(path, method, item, operations[method])
+			if err != nil {
+				return nil, err
+			}
+			if op != nil {
+				catalog.Operations = append(catalog.Operations, op)
+			}
 		}
 	}
+	return catalog, nil
+}
 
+func newCatalog(cfg Config, doc *openapi3.T) *Catalog {
 	name := cfg.Name
 	if name == "" {
 		name = "goapitomcp"
@@ -95,192 +141,115 @@ func LoadCatalog(ctx context.Context, cfg Config) (*Catalog, error) {
 	if cfg.BaseURL != nil {
 		catalog.BaseURL = cloneURL(cfg.BaseURL)
 	} else {
-		catalog.BaseURL = firstAbsoluteServerURL(doc.Servers)
+		catalog.BaseURL = selectServerURL(doc.Servers, cfg.APIHandler != nil)
 	}
 
-	if doc.Paths != nil {
-		usedNames := make(map[string]int)
-		for _, pathName := range sortedPathKeys(doc.Paths) {
-			pathItem := doc.Paths.Value(pathName)
-			if pathItem == nil {
-				continue
-			}
-			for _, method := range sortedMethods(pathItem.Operations()) {
-				operation := pathItem.GetOperation(method)
-				if operation == nil {
-					continue
-				}
-				if !operationFilterAllows(cfg.Filter, method, pathName, operation) {
-					continue
-				}
-				op, err := buildOperation(pathName, method, pathItem, operation, doc.Security, cfg.ToolNamePrefix, usedNames, cfg.SkipResponseDocumentation, cfg.SkipSchemaExtensions)
-				if err != nil {
-					return nil, err
-				}
-				catalog.Operations = append(catalog.Operations, op)
-			}
-		}
+	catalog.dispatch = newUpstreamDispatch(cfg)
+	if cfg.APIHandler != nil && catalog.BaseURL == nil {
+		catalog.BaseURL = &url.URL{Scheme: "http", Host: "localhost"}
 	}
 
-	return catalog, nil
+	return catalog
 }
 
-func supportedOpenAPIVersion(version string) bool {
-	return version == "3" ||
-		version == "3.0" || strings.HasPrefix(version, "3.0.") ||
-		version == "3.1" || strings.HasPrefix(version, "3.1.")
+// Construction state shared by operations in one catalog, including the names
+// already assigned in deterministic path and method order.
+type operationBuilder struct {
+	source    *openAPIDocument
+	cfg       Config
+	format    toolSchemaFormat
+	usedNames map[string]int
 }
 
-func operationFilterAllows(filter *OperationFilter, method string, pathName string, operation *openapi3.Operation) bool {
-	if operation == nil {
-		return false
+func (b *operationBuilder) build(path, method string, item *openapi3.PathItem, original *openapi3.Operation) (*Operation, error) {
+	if !b.cfg.Filter.allowsOperation(method, path, original) {
+		return nil, nil
 	}
-	if filter != nil && filter.ExcludeInternal && isTrueExtension(operation.Extensions["x-internal"]) {
-		return false
-	}
-	if filter != nil && filter.ExcludeNonJSONResponses && hasNonJSONSuccessResponse(operation) {
-		return false
-	}
-	return filter.Allows(method, pathName, operation.OperationID, operation.Tags)
-}
-
-func isTrueExtension(value any) bool {
-	result, ok := value.(bool)
-	return ok && result
-}
-
-func resolveRefRoot(cfg Config) (string, error) {
-	if cfg.RefRoot != "" {
-		return cleanAbs(cfg.RefRoot)
-	}
-	if cfg.SpecBaseURI == nil {
-		return "", errors.New("SpecBaseURI is required when RefRoot is not set")
-	}
-	if cfg.SpecBaseURI.Scheme != "" && cfg.SpecBaseURI.Scheme != "file" {
-		return "", fmt.Errorf("SpecBaseURI scheme %q cannot be used for local refs", cfg.SpecBaseURI.Scheme)
-	}
-	if cfg.SpecBaseURI.Host != "" {
-		return "", fmt.Errorf("SpecBaseURI host %q is not supported for local refs", cfg.SpecBaseURI.Host)
-	}
-	basePath := filepath.FromSlash(cfg.SpecBaseURI.Path)
-	if basePath == "" {
-		return "", errors.New("SpecBaseURI must include a local file path")
-	}
-	return cleanAbs(filepath.Dir(basePath))
-}
-
-func guardedRefReader(refRoot string) openapi3.ReadFromURIFunc {
-	return func(_ *openapi3.Loader, uri *url.URL) ([]byte, error) {
-		if uri.Scheme != "" && uri.Scheme != "file" {
-			return nil, fmt.Errorf("remote OpenAPI refs are not supported: %s", uri.String())
-		}
-		if uri.Host != "" {
-			return nil, fmt.Errorf("OpenAPI refs with hosts are not supported: %s", uri.String())
-		}
-		candidate, err := cleanAbs(filepath.FromSlash(uri.Path))
-		if err != nil {
-			return nil, err
-		}
-		if !isWithinRoot(refRoot, candidate) {
-			return nil, fmt.Errorf("OpenAPI ref %q escapes RefRoot %q", candidate, refRoot)
-		}
-		return os.ReadFile(candidate)
-	}
-}
-
-func fsRefRoot(specBaseURI *url.URL) string {
-	if specBaseURI == nil || specBaseURI.Path == "" {
-		return "."
-	}
-	root := path.Dir(path.Clean(specBaseURI.Path))
-	return strings.TrimPrefix(root, "/")
-}
-
-func fsRefReader(files fs.FS, refRoot string) openapi3.ReadFromURIFunc {
-	return func(_ *openapi3.Loader, uri *url.URL) ([]byte, error) {
-		if uri.Scheme != "" && uri.Scheme != "file" {
-			return nil, fmt.Errorf("remote OpenAPI refs are not supported: %s", uri.String())
-		}
-		if uri.Host != "" {
-			return nil, fmt.Errorf("OpenAPI refs with hosts are not supported: %s", uri.String())
-		}
-		name := strings.TrimPrefix(path.Clean(uri.Path), "/")
-		if name == "." || name == "" {
-			return nil, errors.New("empty OpenAPI ref path")
-		}
-		if refRoot != "." && !isWithinFSRoot(refRoot, name) {
-			return nil, fmt.Errorf("OpenAPI ref %q escapes RefFS root %q", name, refRoot)
-		}
-		return fs.ReadFile(files, name)
-	}
-}
-
-func isWithinFSRoot(root string, candidate string) bool {
-	rel, err := filepath.Rel(root, candidate)
+	settings, err := operationSettings(original.Extensions["x-mcp"])
 	if err != nil {
-		return false
+		return nil, fmt.Errorf("%s %s x-mcp: %w", method, path, err)
 	}
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
-}
+	if !settings.Tool {
+		return nil, nil
+	}
 
-func cleanAbs(path string) (string, error) {
-	if path == "" {
-		return "", errors.New("empty path")
-	}
-	if !filepath.IsAbs(path) {
-		abs, err := filepath.Abs(path)
+	restParams := mergedParameterRefs(item.Parameters, original.Parameters)
+	local := *original
+	local.Parameters = restParams
+	effective := &local
+	var removed removedProperties
+	if settings.Overlay != nil {
+		inheritOverlayDefaults(effective, item, b.source.spec)
+		effective, removed, err = b.source.applyOperationOverlay(path, method, effective, settings.Overlay)
 		if err != nil {
-			return "", err
+			return nil, fmt.Errorf("%s %s x-mcp.overlay: %w", method, path, err)
 		}
-		path = abs
 	}
-	return filepath.Clean(path), nil
+	op := b.toolDefinition(path, method, effective)
+	op.setServerOverride(b.cfg, item.Servers, effective.Servers)
+	op.responseLimit = settings.MaxResponseBytes
+	op.removedProperties = removed
+
+	if b.cfg.DisableToolEnforcement {
+		op.responseLimit = maxResponseBytes
+		if settings.Overlay != nil {
+			op.restRequest = b.restOperation(op, item, original, restParams)
+		}
+		return op, nil
+	}
+	if settings.Overlay != nil {
+		for _, ref := range restParams {
+			p := ref.Value
+			if effective.Parameters.GetByInAndName(p.In, p.Name) == nil {
+				op.excludedParameters = append(op.excludedParameters, ref)
+			}
+		}
+	}
+	// Capture the public definition before adding explicit exclusions to the runtime schemas.
+	removed.enforcePropertyExclusions()
+	if b.format.openapi30 {
+		if err := op.compileContracts(b.format); err != nil {
+			return nil, fmt.Errorf("%s %s tool schema: %w", method, path, err)
+		}
+	}
+	return op, nil
 }
 
-func isWithinRoot(root string, candidate string) bool {
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return false
+func inheritOverlayDefaults(op *openapi3.Operation, item *openapi3.PathItem, doc *openapi3.T) {
+	if op.Servers == nil {
+		servers := item.Servers
+		if len(servers) == 0 {
+			servers = doc.Servers
+		}
+		if len(servers) != 0 {
+			op.Servers = &servers
+		}
 	}
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+	if op.Security == nil && len(doc.Security) != 0 {
+		op.Security = &doc.Security
+	}
 }
 
-func sortedPathKeys(paths *openapi3.Paths) []string {
-	keys := make([]string, 0, paths.Len())
-	for key := range paths.Map() {
-		keys = append(keys, key)
+func (b *operationBuilder) restOperation(tool *Operation, item *openapi3.PathItem, original *openapi3.Operation, restParams openapi3.Parameters) *Operation {
+	rest := *tool
+	rest.setServerOverride(b.cfg, item.Servers, original.Servers)
+	rest.Parameters = toolParameters(mergedParameterRefs(tool.route.Operation.Parameters, restParams), b.format)
+	if original.RequestBody != nil {
+		rest.RequestBody = buildRequestBody(original.RequestBody, b.format)
 	}
-	slices.Sort(keys)
-	return keys
+	rest.Security = effectiveSecurity(original, b.source.spec.Security)
+	return &rest
 }
 
-func sortedMethods(operations map[string]*openapi3.Operation) []string {
-	methods := make([]string, 0, len(operations))
-	for method := range operations {
-		methods = append(methods, method)
-	}
-	slices.Sort(methods)
-	return methods
-}
-
-func sortedResponseKeys(responses *openapi3.Responses) []string {
-	keys := make([]string, 0, responses.Len())
-	for key := range responses.Map() {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func buildOperation(pathName string, method string, pathItem *openapi3.PathItem, operation *openapi3.Operation, rootSecurity openapi3.SecurityRequirements, toolNamePrefix string, usedNames map[string]int, skipResponseDocumentation bool, skipSchemaExtensions bool) (*Operation, error) {
-	params := mergeParameters(pathItem.Parameters, operation.Parameters, skipSchemaExtensions)
-	requestBody := buildRequestBody(operation.RequestBody, skipSchemaExtensions)
-	security := effectiveSecurity(operation, rootSecurity)
+func (b *operationBuilder) toolDefinition(pathName, method string, operation *openapi3.Operation) *Operation {
+	params := toolParameters(operation.Parameters, b.format)
+	requestBody := buildRequestBody(operation.RequestBody, b.format)
+	security := effectiveSecurity(operation, b.source.spec.Security)
 	responseDocumentation := buildResponseDocumentation(operation)
-	toolName := uniqueToolName(operation.OperationID, method, pathName, toolNamePrefix, usedNames)
+	toolName := uniqueToolName(operation.OperationID, method, pathName, b.cfg.ToolNamePrefix, b.usedNames)
 
 	descriptionDocumentation := responseDocumentation
-	if skipResponseDocumentation {
+	if b.cfg.SkipResponseDocumentation {
 		descriptionDocumentation = ""
 	}
 
@@ -288,56 +257,64 @@ func buildOperation(pathName string, method string, pathItem *openapi3.PathItem,
 		ToolName:              toolName,
 		Title:                 operation.Summary,
 		Description:           buildDescription(method, pathName, operation, security, requestBody, descriptionDocumentation),
-		Method:                strings.ToUpper(method),
+		Method:                method,
 		Path:                  pathName,
 		OperationID:           operation.OperationID,
 		Parameters:            params,
 		RequestBody:           requestBody,
-		OutputSchema:          buildOutputSchema(operation, skipSchemaExtensions),
+		route:                 routers.Route{Spec: b.source.spec, Operation: operation, Method: method, Path: pathName},
+		OutputSchema:          buildOutputSchema(operation, method, b.format),
 		ResponseDocumentation: responseDocumentation,
 		Security:              security,
 	}
-	op.InputSchema = buildInputSchema(params, requestBody)
-	return op, nil
+	op.InputSchema = buildInputSchema(params, requestBody, b.format)
+	return op
 }
 
-func mergeParameters(pathParams openapi3.Parameters, operationParams openapi3.Parameters, skipSchemaExtensions bool) []Parameter {
-	type keyed struct {
-		in   string
-		name string
-	}
-	order := make([]keyed, 0, len(pathParams)+len(operationParams))
-	merged := make(map[keyed]Parameter)
-
-	add := func(ref *openapi3.ParameterRef) {
-		if ref == nil || ref.Value == nil {
-			return
+func mergedParameterRefs(pathParams, operationParams openapi3.Parameters) openapi3.Parameters {
+	var merged openapi3.Parameters
+	positions := make(map[[2]string]int)
+	for _, refs := range []openapi3.Parameters{pathParams, operationParams} {
+		for _, ref := range refs {
+			if ref == nil || ref.Value == nil {
+				continue
+			}
+			key := [2]string{ref.Value.In, ref.Value.Name}
+			if i, ok := positions[key]; ok {
+				merged[i] = ref
+			} else {
+				positions[key] = len(merged)
+				merged = append(merged, ref)
+			}
 		}
+	}
+	return merged
+}
+
+func toolParameters(refs openapi3.Parameters, format toolSchemaFormat) []Parameter {
+	params := make([]Parameter, 0, len(refs))
+	for _, ref := range refs {
 		p := ref.Value
-		key := keyed{in: p.In, name: p.Name}
-		if _, ok := merged[key]; !ok {
-			order = append(order, key)
+		schema := p.Schema
+		var contentType string
+		for kind, media := range p.Content { // OpenAPI permits a single media type per parameter.
+			contentType = kind
+			if media != nil {
+				schema = media.Schema
+			}
 		}
-		merged[key] = Parameter{
-			Name:        p.Name,
-			In:          p.In,
-			Description: p.Description,
-			Required:    p.Required || p.In == openapi3.ParameterInPath,
-			Style:       defaultStyle(p),
-			Explode:     defaultExplode(p),
-			Schema:      schemaRefToMap(p.Schema, skipSchemaExtensions),
-		}
-	}
-	for _, ref := range pathParams {
-		add(ref)
-	}
-	for _, ref := range operationParams {
-		add(ref)
-	}
-
-	params := make([]Parameter, 0, len(order))
-	for _, key := range order {
-		params = append(params, merged[key])
+		params = append(params, Parameter{
+			Name:             p.Name,
+			In:               p.In,
+			Description:      p.Description,
+			Required:         p.Required || p.In == openapi3.ParameterInPath,
+			Style:            defaultStyle(p),
+			Explode:          defaultExplode(p),
+			Schema:           format.render(schema, ""),
+			validationSchema: schema,
+			contentType:      contentType,
+			allowReserved:    p.AllowReserved,
+		})
 	}
 	return params
 }
@@ -365,7 +342,7 @@ func defaultExplode(p *openapi3.Parameter) bool {
 	return defaultStyle(p) == "form"
 }
 
-func buildRequestBody(ref *openapi3.RequestBodyRef, skipSchemaExtensions bool) *RequestBody {
+func buildRequestBody(ref *openapi3.RequestBodyRef, format toolSchemaFormat) *RequestBody {
 	if ref == nil || ref.Value == nil {
 		return nil
 	}
@@ -377,7 +354,8 @@ func buildRequestBody(ref *openapi3.RequestBodyRef, skipSchemaExtensions bool) *
 		Description: body.Description,
 	}
 	if media != nil {
-		rb.Schema = schemaRefToMap(media.Schema, skipSchemaExtensions)
+		rb.media = *media
+		rb.Schema = format.render(media.Schema, "")
 	}
 	return rb
 }
@@ -389,13 +367,8 @@ func selectJSONMediaType(content openapi3.Content) (string, *openapi3.MediaType)
 	if media := content.Get("application/json"); media != nil {
 		return "application/json", media
 	}
-	keys := make([]string, 0, len(content))
-	for mediaType := range content {
-		keys = append(keys, mediaType)
-	}
-	slices.Sort(keys)
-	for _, mediaType := range keys {
-		if strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json") {
+	for _, mediaType := range slices.Sorted(maps.Keys(content)) {
+		if isJSONContentType(mediaType) {
 			return mediaType, content[mediaType]
 		}
 	}
@@ -410,8 +383,10 @@ func selectRequestMediaType(content openapi3.Content) (string, *openapi3.MediaTy
 	if content == nil {
 		return "", nil
 	}
-	if media := content.Get("application/x-www-form-urlencoded"); media != nil {
-		return "application/x-www-form-urlencoded", media
+	for _, kind := range []string{"application/x-www-form-urlencoded", "multipart/form-data", "text/plain", "application/octet-stream"} {
+		if media := content.Get(kind); media != nil {
+			return kind, media
+		}
 	}
 	return "", nil
 }
@@ -501,11 +476,11 @@ func buildDescription(method string, pathName string, operation *openapi3.Operat
 		if body.MediaType != "" {
 			parts = append(parts, "Request body: "+body.MediaType)
 		} else {
-			parts = append(parts, "Request body: unsupported media type in v1")
+			parts = append(parts, "Request body: unsupported media type")
 		}
 	}
 	if operation.Responses != nil {
-		codes := sortedResponseKeys(operation.Responses)
+		codes := operation.Responses.Keys()
 		if len(codes) > 0 {
 			parts = append(parts, "Responses: "+strings.Join(codes, ", "))
 		}
@@ -519,13 +494,37 @@ func buildDescription(method string, pathName string, operation *openapi3.Operat
 	return strings.Join(parts, "\n\n")
 }
 
-func firstAbsoluteServerURL(servers openapi3.Servers) *url.URL {
+func (op *Operation) setServerOverride(cfg Config, pathServers openapi3.Servers, operationServers *openapi3.Servers) {
+	servers := pathServers
+	if operationServers != nil {
+		servers = *operationServers
+	}
+	op.hasServerOverride = cfg.BaseURL == nil && len(servers) > 0
+	if op.hasServerOverride {
+		op.serverOverride = selectServerURL(servers, cfg.APIHandler != nil)
+	}
+}
+
+func selectServerURL(servers openapi3.Servers, inProcess bool) *url.URL {
 	for _, server := range servers {
-		if server == nil || server.URL == "" || strings.Contains(server.URL, "{") {
+		if server == nil || server.URL == "" {
 			continue
 		}
-		u, err := url.Parse(server.URL)
-		if err == nil && u.IsAbs() && u.Host != "" {
+		address := server.URL
+		for name, variable := range server.Variables {
+			if variable != nil {
+				address = strings.ReplaceAll(address, "{"+name+"}", variable.Default)
+			}
+		}
+		if strings.ContainsAny(address, "{}") {
+			continue
+		}
+		u, err := url.Parse(address)
+		if err == nil && inProcess && !u.IsAbs() {
+			origin := url.URL{Scheme: "http", Host: "localhost"}
+			return origin.ResolveReference(u)
+		}
+		if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
 			return u
 		}
 	}
@@ -538,76 +537,4 @@ func cloneURL(u *url.URL) *url.URL {
 	}
 	c := *u
 	return &c
-}
-
-// schemaRefToMap converts a schema to the JSON Schema of a tool. References to
-// other schemas of the OpenAPI document are inlined: a tool's schema stands on
-// its own, so a "$ref" into the document would point to nothing. With
-// skipExtensions, the "x-" keywords of every schema in it are left out.
-func schemaRefToMap(ref *openapi3.SchemaRef, skipExtensions bool) map[string]any {
-	inlined := inlineSchemaRef(ref, map[*openapi3.Schema]bool{}, skipExtensions)
-	if inlined == nil || inlined.Value == nil {
-		return map[string]any{}
-	}
-	data, err := json.Marshal(inlined.Value)
-	if err != nil {
-		return map[string]any{}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return map[string]any{}
-	}
-	return out
-}
-
-// inlineSchemaRef returns a copy of the schema in which every reference is
-// replaced by the schema it refers to. A schema that contains itself becomes an
-// open schema where it repeats, which keeps the copy finite. The discriminator
-// is left out: its mapping names schemas of the document.
-func inlineSchemaRef(ref *openapi3.SchemaRef, visiting map[*openapi3.Schema]bool, skipExtensions bool) *openapi3.SchemaRef {
-	if ref == nil {
-		return nil
-	}
-	if ref.Value == nil || visiting[ref.Value] {
-		return &openapi3.SchemaRef{Value: &openapi3.Schema{}}
-	}
-	visiting[ref.Value] = true
-	defer delete(visiting, ref.Value)
-
-	schema := *ref.Value
-	schema.OneOf = inlineSchemaRefs(schema.OneOf, visiting, skipExtensions)
-	schema.AnyOf = inlineSchemaRefs(schema.AnyOf, visiting, skipExtensions)
-	schema.AllOf = inlineSchemaRefs(schema.AllOf, visiting, skipExtensions)
-	schema.Not = inlineSchemaRef(schema.Not, visiting, skipExtensions)
-	schema.Items = inlineSchemaRef(schema.Items, visiting, skipExtensions)
-	schema.AdditionalProperties.Schema = inlineSchemaRef(schema.AdditionalProperties.Schema, visiting, skipExtensions)
-	schema.Discriminator = nil
-	// The copy shares its extensions with the document, so they are cloned
-	// before any is deleted. Keywords kin-openapi does not know are kept in the
-	// same map; only those starting with "x-" are extensions.
-	if skipExtensions {
-		schema.Extensions = maps.Clone(schema.Extensions)
-		maps.DeleteFunc(schema.Extensions, func(key string, _ any) bool {
-			return strings.HasPrefix(key, "x-")
-		})
-	}
-	if schema.Properties != nil {
-		properties := make(openapi3.Schemas, len(schema.Properties))
-		for name, property := range schema.Properties {
-			properties[name] = inlineSchemaRef(property, visiting, skipExtensions)
-		}
-		schema.Properties = properties
-	}
-	return &openapi3.SchemaRef{Value: &schema}
-}
-
-func inlineSchemaRefs(refs openapi3.SchemaRefs, visiting map[*openapi3.Schema]bool, skipExtensions bool) openapi3.SchemaRefs {
-	if refs == nil {
-		return nil
-	}
-	inlined := make(openapi3.SchemaRefs, 0, len(refs))
-	for _, ref := range refs {
-		inlined = append(inlined, inlineSchemaRef(ref, visiting, skipExtensions))
-	}
-	return inlined
 }

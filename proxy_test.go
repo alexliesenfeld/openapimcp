@@ -46,6 +46,7 @@ servers:
 paths:
   /pets/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getPet
       summary: Get pet
       parameters:
@@ -61,6 +62,9 @@ paths:
       responses:
         '200':
           description: ok
+          content:
+            application/json:
+              schema: {type: object}
 `
 	baseURL := mustParseURL(t, backend.URL+"/override")
 	handler, err := NewHandler(ctx, Config{
@@ -261,6 +265,7 @@ info:
 paths:
   /pets:
     post:
+      x-mcp: {tool: true}
       operationId: createPet
       requestBody:
         required: true
@@ -275,6 +280,9 @@ paths:
       responses:
         '201':
           description: created
+          content:
+            application/json:
+              schema: {type: object}
 `
 	catalog, err := LoadCatalog(context.Background(), Config{
 		Spec:    strings.NewReader(spec),
@@ -314,6 +322,7 @@ info:
 paths:
   /pets/{petId}/visits:
     get:
+      x-mcp: {tool: true}
       operationId: listVisits
       parameters:
         - name: petId
@@ -382,6 +391,7 @@ info:
 paths:
   /required:
     post:
+      x-mcp: {tool: true}
       operationId: requiredBody
       requestBody:
         required: true
@@ -394,6 +404,7 @@ paths:
           description: ok
   /optional:
     post:
+      x-mcp: {tool: true}
       operationId: optionalBody
       requestBody:
         required: false
@@ -406,6 +417,7 @@ paths:
           description: ok
   /vendor:
     post:
+      x-mcp: {tool: true}
       operationId: vendorJSON
       requestBody:
         required: true
@@ -418,6 +430,7 @@ paths:
           description: ok
   /form:
     post:
+      x-mcp: {tool: true}
       operationId: formBody
       requestBody:
         required: true
@@ -512,6 +525,7 @@ security:
 paths:
   /tokens:
     post:
+      x-mcp: {tool: true}
       operationId: createToken
       requestBody:
         required: true
@@ -576,6 +590,7 @@ info:
 paths:
   /items/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getItem
       parameters:
         - name: id
@@ -737,12 +752,14 @@ security:
 paths:
   /protected:
     get:
+      x-mcp: {tool: true}
       operationId: protected
       responses:
         '200':
           description: ok
   /basic:
     get:
+      x-mcp: {tool: true}
       operationId: basic
       security:
         - BasicAuth: []
@@ -751,6 +768,7 @@ paths:
           description: ok
   /bearer:
     get:
+      x-mcp: {tool: true}
       operationId: bearer
       security:
         - BearerAuth: []
@@ -759,6 +777,7 @@ paths:
           description: ok
   /public:
     get:
+      x-mcp: {tool: true}
       operationId: public
       security: []
       responses:
@@ -845,6 +864,7 @@ info:
 paths:
   /status:
     get:
+      x-mcp: {tool: true}
       operationId: getStatus
       parameters:
         - name: q
@@ -1120,11 +1140,12 @@ info:
 paths:
   /messages:
     post:
+      x-mcp: {tool: true}
       operationId: createMessage
       requestBody:
         required: true
         content:
-          text/plain:
+          application/xml:
             schema:
               type: string
       responses:
@@ -1148,7 +1169,7 @@ paths:
 		t.Fatalf("IsError = false, want true")
 	}
 	payload := decodePayload(t, result)
-	if !strings.Contains(payload.Body.(string), "supported JSON or form request body") {
+	if !strings.Contains(payload.Body.(string), "supported request body") {
 		t.Fatalf("payload.Body = %#v", payload.Body)
 	}
 }
@@ -1191,19 +1212,19 @@ func TestToolAnnotationsByHTTPMethod(t *testing.T) {
 }
 
 func TestParseResponseBodyEdgeCases(t *testing.T) {
-	if got := parseResponseBody("application/json", nil); got != nil {
-		t.Fatalf("empty JSON body = %#v, want nil", got)
+	if got, err := parseResponseBody("application/json", nil); got != nil || err != nil {
+		t.Fatalf("empty JSON body = %#v, %v", got, err)
 	}
-	if got := parseResponseBody("application/json", []byte(`{"ok":`)); got != `{"ok":` {
-		t.Fatalf("invalid JSON body = %#v, want original string", got)
+	if _, err := parseResponseBody("application/json", []byte(`{"ok":`)); err == nil {
+		t.Fatal("invalid JSON body accepted")
 	}
-	body := parseResponseBody("application/vnd.example+json; charset=utf-8", []byte(`{"ok":true}`))
+	body, err := parseResponseBody("application/vnd.example+json; charset=utf-8", []byte(`{"ok":true}`))
 	object, ok := body.(map[string]any)
-	if !ok || object["ok"] != true {
-		t.Fatalf("vendor JSON body = %#v, want parsed object", body)
+	if err != nil || !ok || object["ok"] != true {
+		t.Fatalf("vendor JSON body = %#v, %v", body, err)
 	}
-	if got := parseResponseBody("text/plain", []byte("hello")); got != "hello" {
-		t.Fatalf("text body = %#v, want hello", got)
+	if got, err := parseResponseBody("text/plain", []byte("hello")); got != "hello" || err != nil {
+		t.Fatalf("text body = %#v, %v", got, err)
 	}
 }
 
@@ -1313,9 +1334,13 @@ info:
 paths:
   /status:
     get:
+      x-mcp: {tool: true}
       operationId: getStatus
       responses:
         '200':
           description: ok
+          content:
+            application/json:
+              schema: {type: object}
 `
 }

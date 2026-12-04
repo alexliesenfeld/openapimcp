@@ -8,6 +8,7 @@ servers:
 paths:
   /pets:
     get:
+      x-mcp: {tool: true}
       operationId: listPets
       summary: List pets
       description: Returns a paged list of pets.
@@ -38,6 +39,7 @@ paths:
                     type: string
                     description: URL to the next page, if any.
     post:
+      x-mcp: {tool: true}
       operationId: createPet
       summary: Create pet
       security:

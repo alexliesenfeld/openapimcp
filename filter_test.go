@@ -134,12 +134,14 @@ info:
 paths:
   /public:
     get:
+      x-mcp: {tool: true}
       operationId: listPublic
       tags: [public]
       responses:
         '200':
           description: ok
     delete:
+      x-mcp: {tool: true}
       operationId: deletePublic
       tags: [public]
       responses:
@@ -147,6 +149,7 @@ paths:
           description: deleted
   /admin/users:
     get:
+      x-mcp: {tool: true}
       operationId: listAdminUsers
       tags: [admin]
       responses:
@@ -154,6 +157,7 @@ paths:
           description: ok
   /debug/status:
     get:
+      x-mcp: {tool: true}
       operationId: debugStatus
       tags: [debug]
       responses:
@@ -161,6 +165,7 @@ paths:
           description: ok
   /internal/status:
     get:
+      x-mcp: {tool: true}
       operationId: internalStatus
       tags: [internal]
       x-internal: true
@@ -169,6 +174,7 @@ paths:
           description: ok
   /users/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getUser
       tags: [users]
       parameters:
@@ -181,6 +187,7 @@ paths:
         '200':
           description: ok
     post:
+      x-mcp: {tool: true}
       operationId: updateUser
       tags: [users]
       parameters:

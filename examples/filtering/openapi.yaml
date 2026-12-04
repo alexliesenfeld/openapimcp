@@ -7,6 +7,7 @@ servers:
 paths:
   /users:
     get:
+      x-mcp: {tool: true}
       operationId: listUsers
       summary: List users
       tags: [users]
@@ -28,6 +29,7 @@ paths:
                         email:
                           type: string
     post:
+      x-mcp: {tool: true}
       operationId: createUser
       summary: Create user
       tags: [users]
@@ -47,6 +49,7 @@ paths:
           description: Created
   /admin/users:
     delete:
+      x-mcp: {tool: true}
       operationId: deleteAllUsers
       summary: Delete all users
       tags: [admin]
@@ -55,6 +58,7 @@ paths:
           description: Deleted
   /debug/status:
     get:
+      x-mcp: {tool: true}
       operationId: debugStatus
       summary: Internal debug status
       tags: [debug, internal]

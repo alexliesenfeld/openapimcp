@@ -2,12 +2,15 @@ package goapitomcp
 
 import (
 	"encoding/json"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
-func buildInputSchema(params []Parameter, body *RequestBody) map[string]any {
+func buildInputSchema(params []Parameter, body *RequestBody, format toolSchemaFormat) map[string]any {
 	schema := map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
@@ -22,7 +25,7 @@ func buildInputSchema(params []Parameter, body *RequestBody) map[string]any {
 		openapi3.ParameterInHeader,
 		openapi3.ParameterInCookie,
 	} {
-		groupSchema, groupRequired, ok := buildParameterGroupSchema(params, group)
+		groupSchema, groupRequired, ok := buildParameterGroupSchema(params, group, format)
 		if !ok {
 			continue
 		}
@@ -33,7 +36,7 @@ func buildInputSchema(params []Parameter, body *RequestBody) map[string]any {
 	}
 
 	if body != nil {
-		bodySchema := cloneSchemaMap(body.Schema)
+		bodySchema := format.render(body.media.Schema, "/properties/body")
 		if len(bodySchema) == 0 {
 			bodySchema = map[string]any{}
 		}
@@ -57,7 +60,7 @@ func buildInputSchema(params []Parameter, body *RequestBody) map[string]any {
 	return schema
 }
 
-func buildParameterGroupSchema(params []Parameter, group string) (map[string]any, []string, bool) {
+func buildParameterGroupSchema(params []Parameter, group string, format toolSchemaFormat) (map[string]any, []string, bool) {
 	properties := make(map[string]any)
 	var required []string
 
@@ -65,7 +68,7 @@ func buildParameterGroupSchema(params []Parameter, group string) (map[string]any
 		if param.In != group {
 			continue
 		}
-		paramSchema := cloneSchemaMap(param.Schema)
+		paramSchema := format.render(param.validationSchema, "/properties/"+group+"/properties/"+pointerToken(param.Name))
 		if len(paramSchema) == 0 {
 			paramSchema = map[string]any{}
 		}
@@ -95,17 +98,109 @@ func buildParameterGroupSchema(params []Parameter, group string) (map[string]any
 	return schema, required, true
 }
 
-func cloneSchemaMap(in map[string]any) map[string]any {
-	if in == nil {
-		return nil
+// A published schema lives inside an MCP envelope. Recursive references point
+// to their actual location in that envelope. Only typed schema children are
+// expanded, so examples, defaults and extension payloads retain literal keys.
+type toolSchemaFormat struct {
+	openapi30, skipExtensions bool
+	direction                 schemaDirection
+}
+
+type schemaDirection uint8
+
+const (
+	requestSchema schemaDirection = iota
+	responseSchema
+)
+
+func (f toolSchemaFormat) render(ref *openapi3.SchemaRef, root string) map[string]any {
+	value := f.expand(ref, root, make(map[*openapi3.Schema]string))
+	if boolean, ok := value.(bool); ok {
+		if !boolean {
+			return map[string]any{"not": map[string]any{}}
+		}
+		return map[string]any{}
 	}
-	data, err := json.Marshal(in)
-	if err != nil {
-		return nil
+	// Convert the OpenAPI marshaler's scalar types to JSON values for callers.
+	data, _ := json.Marshal(value)
+	var result map[string]any
+	_ = decodeJSONValue(data, &result)
+	return result
+}
+
+func (f toolSchemaFormat) expand(ref *openapi3.SchemaRef, path string, ancestors map[*openapi3.Schema]string) any {
+	if ref == nil || ref.Value == nil {
+		return map[string]any{}
 	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil
+	s := ref.Value
+	if target, seen := ancestors[s]; seen {
+		return map[string]any{"$ref": "#" + (&url.URL{Fragment: target}).EscapedFragment()}
 	}
-	return out
+	ancestors[s] = path
+	defer delete(ancestors, s)
+	raw, _ := s.MarshalYAML()
+	object, ok := raw.(map[string]any)
+	if !ok {
+		return raw
+	}
+	delete(object, "discriminator")
+	for key, child := range object {
+		if f.skipExtensions && strings.HasPrefix(key, "x-") {
+			delete(object, key)
+			continue
+		}
+		at := path + "/" + pointerToken(key)
+		switch v := child.(type) {
+		case *openapi3.SchemaRef:
+			object[key] = f.expand(v, at, ancestors)
+		case *openapi3.BoolSchema:
+			if v.Schema != nil {
+				object[key] = f.expand(v.Schema, at, ancestors)
+			}
+		case openapi3.SchemaRefs:
+			items := make([]any, len(v))
+			for i, sub := range v {
+				items[i] = f.expand(sub, at+"/"+strconv.Itoa(i), ancestors)
+			}
+			object[key] = items
+		case openapi3.Schemas:
+			children := make(map[string]any, len(v))
+			for name, sub := range v {
+				children[name] = f.expand(sub, at+"/"+pointerToken(name), ancestors)
+			}
+			object[key] = children
+		}
+	}
+	if f.openapi30 {
+		f.applyOpenAPI30Keywords(object, s)
+	}
+	return object
+}
+
+func (f toolSchemaFormat) applyOpenAPI30Keywords(object map[string]any, s *openapi3.Schema) {
+	delete(object, "nullable")
+	if s.Nullable && s.Type != nil {
+		object["type"] = append(slices.Clone(s.Type.Slice()), "null")
+	}
+	for _, bounds := range [][2]string{{"minimum", "exclusiveMinimum"}, {"maximum", "exclusiveMaximum"}} {
+		if exclusive, ok := object[bounds[1]].(openapi3.ExclusiveBound); ok && exclusive.Bool != nil {
+			delete(object, bounds[1])
+			if exclusive.IsTrue() && object[bounds[0]] != nil {
+				object[bounds[1]] = object[bounds[0]]
+				delete(object, bounds[0])
+			}
+		}
+	}
+	required := slices.Clone(s.Required)
+	for name, sub := range s.Properties {
+		if sub != nil && sub.Value != nil && ((f.direction == requestSchema && sub.Value.ReadOnly) || (f.direction == responseSchema && sub.Value.WriteOnly)) {
+			object["properties"].(map[string]any)[name] = false
+			required = slices.DeleteFunc(required, func(n string) bool { return n == name })
+		}
+	}
+	if len(required) > 0 {
+		object["required"] = required
+	} else {
+		delete(object, "required")
+	}
 }

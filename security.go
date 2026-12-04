@@ -10,6 +10,25 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
+// SecurityScheme describes an OpenAPI security scheme discovered in the spec.
+type SecurityScheme struct {
+	ID                string
+	Type              string
+	Scheme            string
+	In                string
+	Name              string
+	Description       string
+	BearerFormat      string
+	OpenIDConnectURL  string
+	DefaultCredential string
+}
+
+// SecurityRequirement describes one operation security requirement.
+type SecurityRequirement struct {
+	ID     string
+	Scopes []string
+}
+
 func collectSecuritySchemes(doc *openapi3.T) []SecurityScheme {
 	if doc == nil || doc.Components == nil || len(doc.Components.SecuritySchemes) == 0 {
 		return nil

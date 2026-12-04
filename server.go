@@ -20,8 +20,7 @@ func NewServer(ctx context.Context, cfg Config) (*mcp.Server, error) {
 		Version: catalog.Version,
 	}, &mcp.ServerOptions{})
 
-	for _, operation := range catalog.Operations {
-		op := operation
+	for _, op := range catalog.Operations {
 		server.AddTool(&mcp.Tool{
 			Name:         op.ToolName,
 			Title:        op.Title,
@@ -38,7 +37,7 @@ func NewServer(ctx context.Context, cfg Config) (*mcp.Server, error) {
 }
 
 func toolAnnotations(method string, title string) *mcp.ToolAnnotations {
-	readOnly := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+	readOnly := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions || method == "QUERY" || method == http.MethodTrace
 	openWorld := true
 	destructive := !readOnly
 	return &mcp.ToolAnnotations{
@@ -48,4 +47,40 @@ func toolAnnotations(method string, title string) *mcp.ToolAnnotations {
 		OpenWorldHint:   &openWorld,
 		DestructiveHint: &destructive,
 	}
+}
+
+type forwardedHeadersContextKey struct{}
+
+// NewHandler creates a standard net/http handler that serves a Streamable HTTP
+// MCP endpoint.
+func NewHandler(ctx context.Context, cfg Config) (http.Handler, error) {
+	server, err := NewServer(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return server
+	}, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	if len(cfg.ForwardHeaders) == 0 {
+		return handler, nil
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers := make(http.Header, len(cfg.ForwardHeaders))
+		for _, name := range cfg.ForwardHeaders {
+			values := r.Header.Values(name)
+			if len(values) == 0 {
+				continue
+			}
+			headers[http.CanonicalHeaderKey(name)] = append([]string(nil), values...)
+		}
+		if len(headers) > 0 {
+			r = r.WithContext(context.WithValue(r.Context(), forwardedHeadersContextKey{}, headers))
+		}
+		handler.ServeHTTP(w, r)
+	}), nil
 }

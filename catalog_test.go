@@ -21,6 +21,7 @@ servers:
 paths:
   /pets/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: get pet!
       summary: Get a pet
       tags: [pets]
@@ -39,17 +40,20 @@ paths:
           description: ok
   /pets:
     get:
+      x-mcp: {tool: true}
       summary: List pets
       responses:
         '200':
           description: ok
   /things:
     get:
+      x-mcp: {tool: true}
       operationId: duplicate!
       responses:
         '200':
           description: ok
     post:
+      x-mcp: {tool: true}
       operationId: duplicate?
       responses:
         '201':
@@ -113,24 +117,28 @@ info:
 paths:
   /invalid-one:
     get:
+      x-mcp: {tool: true}
       operationId: '!!!'
       responses:
         '200':
           description: ok
   /invalid-two:
     get:
+      x-mcp: {tool: true}
       operationId: '???'
       responses:
         '200':
           description: ok
   /long-one:
     get:
+      x-mcp: {tool: true}
       operationId: ` + longID + `!
       responses:
         '200':
           description: ok
   /long-two:
     get:
+      x-mcp: {tool: true}
       operationId: ` + longID + `?
       responses:
         '200':
@@ -186,6 +194,7 @@ security:
 paths:
   /users/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getUser
       summary: Get user
       security:
@@ -244,7 +253,7 @@ paths:
 	}
 }
 
-func TestLoadCatalogPrefersJSONSuccessResponseForOutputSchema(t *testing.T) {
+func TestLoadCatalogDescribesJSONResponseAndAcceptsEmptySuccess(t *testing.T) {
 	spec := `
 openapi: 3.0.3
 info:
@@ -253,6 +262,7 @@ info:
 paths:
   /widgets:
     post:
+      x-mcp: {tool: true}
       operationId: createWidget
       responses:
         '200':
@@ -279,8 +289,9 @@ paths:
 		t.Fatalf("ResponseDocumentation = %q, want JSON 201 response fields", op.ResponseDocumentation)
 	}
 	body := op.OutputSchema["properties"].(map[string]any)["body"].(map[string]any)
-	if body["properties"].(map[string]any)["id"] == nil {
-		t.Fatalf("OutputSchema body = %#v, want id property", body)
+	alternatives := body["anyOf"].([]map[string]any)
+	if len(alternatives) != 2 || alternatives[0]["type"] != "null" || alternatives[1]["properties"].(map[string]any)["id"] == nil {
+		t.Fatalf("OutputSchema body = %#v, want empty or created widget", body)
 	}
 }
 
@@ -293,6 +304,7 @@ info:
 paths:
   /search:
     get:
+      x-mcp: {tool: true}
       operationId: search
       responses:
         default:
@@ -314,14 +326,15 @@ paths:
 		t.Fatalf("ResponseDocumentation = %q, want default response fields", op.ResponseDocumentation)
 	}
 	body := op.OutputSchema["properties"].(map[string]any)["body"].(map[string]any)
-	if body["properties"].(map[string]any)["message"] == nil {
-		t.Fatalf("OutputSchema body = %#v, want message property", body)
+	alternatives := body["anyOf"].([]map[string]any)
+	if len(alternatives) != 2 || alternatives[0]["type"] != "null" || alternatives[1]["properties"].(map[string]any)["message"] == nil {
+		t.Fatalf("OutputSchema body = %#v, want empty or message response", body)
 	}
 }
 
 func TestLoadCatalogRejectsUnsupportedOpenAPIVersion(t *testing.T) {
 	spec := `
-openapi: 3.2.0
+openapi: 4.0.0
 info:
   title: Demo
   version: 1.0.0
@@ -353,6 +366,7 @@ info:
 paths:
   /pets/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getPet
       responses:
         '200':
@@ -437,6 +451,7 @@ info:
 paths:
   /pets/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getPet
       parameters:
         - $ref: './params.yaml#/components/parameters/PetID'
@@ -471,6 +486,7 @@ info:
 paths:
   /pets/{petId}:
     get:
+      x-mcp: {tool: true}
       operationId: getPet
       parameters:
         - $ref: './parameters.yaml#/components/parameters/PetID'
@@ -538,6 +554,7 @@ info:
 paths:
   /pets:
     get:
+      x-mcp: {tool: true}
       operationId: listPets
       responses:
         '200':
@@ -565,6 +582,7 @@ info:
 paths:
   /pets:
     get:
+      x-mcp: {tool: true}
       operationId: listPets
       responses:
         '200':
@@ -618,6 +636,7 @@ info:
 paths:
   /status:
     get:
+      x-mcp: {tool: true}
       operationId: getStatus
       responses:
         '200':
@@ -664,6 +683,7 @@ info:
 paths:
   /pets:
     get:
+      x-mcp: {tool: true}
       operationId: listPets
       responses:
         '200':
@@ -748,6 +768,7 @@ info:
 paths:
   /pets:
     get:
+      x-mcp: {tool: true}
       operationId: listPets
       responses:
         '200':

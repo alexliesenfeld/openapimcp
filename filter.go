@@ -1,6 +1,53 @@
 package goapitomcp
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/getkin/kin-openapi/openapi3"
+)
+
+// OperationFilter controls which OpenAPI operations become MCP tools.
+//
+// Include-only fields are evaluated first. When an include-only field is set,
+// an operation must match it to remain visible. Exclude fields are evaluated
+// afterward and can still remove matching operations.
+type OperationFilter struct {
+	ExcludeInternal bool
+	// ExcludeNonJSONResponses removes operations whose successful response has
+	// content but no JSON media type, such as file downloads. Like
+	// ExcludeInternal, it needs the operation itself and is applied while the
+	// catalog is built, not by Allows.
+	ExcludeNonJSONResponses bool
+	ExcludePaths            []string
+	ExcludePathPatterns     []string
+	ExcludeOperationIDs     []string
+	ExcludeMethods          []string
+	ExcludeTags             []string
+
+	IncludeOnlyPaths        []string
+	IncludeOnlyPathPatterns []string
+	IncludeOnlyOperationIDs []string
+	IncludeOnlyMethods      []string
+	IncludeOnlyTags         []string
+}
+
+func (filter *OperationFilter) allowsOperation(method string, pathName string, operation *openapi3.Operation) bool {
+	if operation == nil {
+		return false
+	}
+	if filter != nil && filter.ExcludeInternal && isTrueExtension(operation.Extensions["x-internal"]) {
+		return false
+	}
+	if filter != nil && filter.ExcludeNonJSONResponses && hasNonJSONSuccessResponse(operation) {
+		return false
+	}
+	return filter.Allows(method, pathName, operation.OperationID, operation.Tags)
+}
+
+func isTrueExtension(value any) bool {
+	result, ok := value.(bool)
+	return ok && result
+}
 
 // Allows reports whether an operation with the given metadata should be exposed
 // as an MCP tool.

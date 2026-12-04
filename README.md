@@ -1,6 +1,6 @@
 # goapitomcp
 
-`goapitomcp` exposes OpenAPI 3.0 and 3.1 operations as runtime MCP tools over a standard Go `http.Handler`.
+`goapitomcp` exposes operations from OpenAPI 3.0, 3.1 and 3.2 documents as runtime MCP tools over a standard Go `http.Handler`.
 
 No code generation is required: pass an OpenAPI document reader to the library, mount the returned handler wherever your application already serves HTTP, and agents can discover/call the API through MCP.
 
@@ -59,9 +59,98 @@ mcpHandler, err := goapitomcp.NewHandlerFromFS(ctx, apiFiles, "api/openapi.yaml"
 })
 ```
 
+## Opting operations into MCP
+
+Set `x-mcp.tool: true` on each HTTP method you want to expose. A document
+without any marked methods produces an empty tool catalog. This also applies
+when migrating an existing document or using an include-only filter.
+
+```yaml
+x-mcp:
+  tool: true
+  maxResponseBytes: 4096
+  overlay:
+    actions:
+      - target: "$.parameters[?@.name == 'heatingSystemId']"
+        update: {required: true}
+      - target: "$.parameters[?@.name == 'dataPointSlug'].schema.enum[?@ == 'some-slug']"
+        remove: true
+      - target: "$.responses['200'].content['application/json'].schema.items.properties.internalNote"
+        remove: true
+```
+
+Speakeasy evaluates each target as RFC 9535 JSONPath when the catalog loads.
+Here `$` is a private copy of the current operation with inherited parameters,
+servers, security requirements and resolved references. Actions apply in order. A valid target that matches
+zero nodes has no effect, so the same action can apply to different shapes.
+[OpenAPI Overlay 1.1 actions](https://spec.openapis.org/overlay/v1.1.0.html#action-object)
+
+Tool discovery uses the resulting operation. Runtime behavior depends on what
+the overlay changes.
+
+- Removing `some-slug` from an enum rejects that input before the API runs.
+  A disallowed value in a response produces a tool error with the upstream
+  HTTP status and omits the rejected body.
+- Removing a declared request property rejects inputs that supply it, even
+  when the object allows additional properties. Removing a declared response
+  property strips it from both the text and structured MCP result. In the
+  example, every element of the response array loses `internalNote`. Unrelated
+  fields and other uses of the same component keep their own contracts.
+- Updating a description changes tool discovery. Changing a constraint such
+  as `maxItems` changes which values pass validation. The middleware selects
+  the response schema by actual HTTP status and media type.
+
+These checks and field filtering are enabled by default. Set
+`Config.DisableToolEnforcement` to `true` for overlaid tool definitions with
+ordinary REST dispatch and unfiltered upstream data. Tool opt-in still applies.
+
+`maxResponseBytes` bounds both the upstream body and the serialized MCP result,
+including its text and structured content. The default is 10 MiB. Disabling
+enforcement uses the transport's 10 MiB upstream body limit.
+
+Each tool selects one request media type at startup, preferring JSON. For
+multipart requests, pass objects as JSON, arrays as repeated parts and binary
+values as base64 strings. Required custom part headers need a schema default.
+Responses use the media type returned by the API. Field filtering requires a
+structured representation. For an opaque body such as XML, a tool that would
+have to redact a nested property returns an error without exposing the body.
+
+An embedded overlay edits one operation. Document-wide overlays must be
+applied before loading the catalog. Speakeasy's pinned Overlay package handles
+versions 1.0 and 1.1. Overlay 1.2 reusable actions are unavailable. Authentication
+and OAuth scope checks belong in the application's existing HTTP middleware.
+The adapter does not invoke callbacks or follow OpenAPI links.
+
+The library requires Go 1.26.7 or later.
+
+### Sharing a REST handler
+
+Pass the application's REST handler, including its authentication middleware,
+as `Config.APIHandler` to dispatch in process. Mount the same handler for
+ordinary REST clients.
+
+```go
+apiHandler := goapitomcp.MCPValidationMiddleware(restRouter)
+mcpHandler, err := goapitomcp.NewHandler(ctx, goapitomcp.Config{
+    Spec:       spec,
+    APIHandler: apiHandler,
+})
+if err != nil {
+    return err
+}
+mux.Handle("/mcp", mcpHandler)
+mux.Handle("/", apiHandler)
+```
+
+MCP dispatch sets a private Go context value for the selected operation.
+Ordinary REST requests pass through after one context lookup, with their
+original request and response writer. With a remote upstream, the MCP proxy
+performs validation locally. The marker stays in the Go process. The
+[runnable example](examples/basic/main.go) shows both entry points.
+
 ## Filtering
 
-Use `Config.Filter` to decide which OpenAPI operations are exposed as MCP tools.
+Use `Config.Filter` to narrow the operations marked with `x-mcp.tool: true`.
 Include-only rules run first; exclude rules run second.
 
 ```go
@@ -95,17 +184,15 @@ mcpServer, err := goapitomcp.NewServerFromFile(ctx, "openapi.yaml", goapitomcp.C
 })
 ```
 
-Tool input and output schemas are self-contained: references to schemas of the
-OpenAPI document are inlined, and a schema that contains itself is cut off
-where it repeats.
+Tool input and output schemas inline resolved OpenAPI references. Recursive
+branches use JSON Pointers into the published tool schema, so constraints
+continue to apply at every depth.
 
 The schemas keep the OpenAPI specification extensions of the document, the
 `x-` keywords. They are not JSON Schema, and one that describes each value of a
 long enum, such as `x-enumDescriptions`, can be most of a schema's length.
-`SkipSchemaExtensions` leaves them out of the input and output schemas. Like
-the inlining of references, it reaches the subschemas of OpenAPI 3.0's keywords;
-a subschema under a keyword only OpenAPI 3.1 has, such as `patternProperties`,
-keeps its extensions.
+`SkipSchemaExtensions` leaves them out of the input and output schemas,
+including nested schemas under OpenAPI 3.1 keywords such as `patternProperties`.
 
 ## CORS
 
@@ -122,10 +209,10 @@ mux.Handle("/mcp", goapitomcp.WithCORS(mcpHandler, goapitomcp.CORSOptions{
 
 - Dynamic OpenAPI-to-MCP conversion at startup.
 - Standard `http.Handler` and `*mcp.Server` constructors, including file and `fs.FS` helpers.
-- OpenAPI 3.0 and 3.1 support.
-- Local multi-file `$ref` support with `SpecBaseURI`, `RefRoot`, and embedded `fs.FS` specs.
+- OpenAPI 3.0, 3.1 and 3.2 document loading.
+- Local multi-file `$ref` support with `SpecBaseURI`, `RefRoot`, and embedded `fs.FS` specs. HTTP(S) references require a caller-supplied `Config.ReadRemoteRef` resolver.
 - Operation filtering by path, wildcard path pattern, operation ID, method, tag, `x-internal`, and non-JSON responses.
-- Path, query, header, cookie, JSON body, and form body request mapping. Arguments the tool does not take are refused
+- Path, query, header and cookie parameters. Request bodies support JSON, URL-encoded forms, multipart forms, plain text and base64-encoded binary. Arguments the tool does not take are refused
   with an error that says where they belong, such as `{"query": {"search": ...}}` for a top-level `search`.
 - Tool-name prefixing, response-derived output schemas, structured MCP results, and response field documentation for agents.
 - Explicit forwarding of selected inbound MCP request headers to upstream API requests.

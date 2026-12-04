@@ -19,6 +19,7 @@ info:
 paths:
   /pets/{id}:
     get:
+      x-mcp: {tool: true}
       operationId: getPet
       summary: Get a pet by ID
       description: Returns a single pet from the example API.
@@ -57,9 +58,14 @@ func main() {
 		log.Fatal(err)
 	}
 
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc("/api/pets/", handlePet)
+	apiHandler := goapitomcp.MCPValidationMiddleware(apiMux)
+
 	mcpHandler, err := goapitomcp.NewHandler(ctx, goapitomcp.Config{
-		Spec:    strings.NewReader(openAPISpec),
-		BaseURL: baseURL,
+		Spec:       strings.NewReader(openAPISpec),
+		BaseURL:    baseURL,
+		APIHandler: apiHandler,
 		BeforeRequest: func(_ context.Context, _ goapitomcp.OperationContext, r *http.Request) error {
 			r.Header.Set("X-Example-Client", "goapitomcp")
 			return nil
@@ -70,7 +76,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/pets/", handlePet)
+	mux.Handle("/api/", apiHandler)
 	mux.Handle("/mcp", mcpHandler)
 
 	log.Println("example API: http://localhost:8080/api/pets/123?verbose=true")

@@ -1,17 +1,13 @@
 package goapitomcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
-	"mime"
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -32,6 +28,9 @@ func (c *Catalog) callOperation(ctx context.Context, op *Operation, req *mcp.Cal
 		return toolError(0, "text/plain", err.Error()), nil
 	}
 
+	if op.restRequest != nil {
+		op = op.restRequest
+	}
 	if err := checkArgumentNames(op, args); err != nil {
 		return toolError(0, "text/plain", err.Error()), nil
 	}
@@ -45,6 +44,7 @@ func (c *Catalog) callOperation(ctx context.Context, op *Operation, req *mcp.Cal
 		applyHeaders(httpReq, headers)
 	}
 
+	originalPath := httpReq.URL.EscapedPath()
 	if c.cfg.BeforeRequest != nil {
 		if err := c.cfg.BeforeRequest(ctx, OperationContext{
 			ToolName:    op.ToolName,
@@ -56,32 +56,23 @@ func (c *Catalog) callOperation(ctx context.Context, op *Operation, req *mcp.Cal
 		}
 	}
 
-	client := c.cfg.HTTPClient
-	if client == nil {
-		client = http.DefaultClient
+	response := newMCPResponse(op.responseLimit)
+	if c.cfg.DisableToolEnforcement {
+		c.dispatch(response, httpReq)
+		return response.unvalidatedToolResult(), nil
 	}
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return toolError(0, "text/plain", err.Error()), nil
+	call := &mcpInvocation{op: op, arguments: args, response: response}
+	multipartEncoding := op.RequestBody != nil && op.RequestBody.MediaType == "multipart/form-data" && len(op.RequestBody.media.Encoding) > 0
+	if multipartEncoding || c.hasRequestOverrides(op) {
+		call.validateHTTP = true
+		call.checkBody = multipartEncoding || c.cfg.BeforeRequest != nil || (op.RequestBody != nil && httpReq.Header.Get("Content-Type") != op.RequestBody.MediaType)
+		if httpReq.URL.EscapedPath() != originalPath {
+			call.changedPathTemplate = strings.TrimRight(c.baseURL(op).EscapedPath(), "/") + "/" + strings.TrimLeft(op.Path, "/")
+		}
 	}
-	defer resp.Body.Close()
-
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if readErr != nil {
-		return toolError(resp.StatusCode, "text/plain", readErr.Error()), nil
-	}
-	if len(body) > maxResponseBytes {
-		return toolError(resp.StatusCode, "text/plain", "response body exceeds 10 MiB limit"), nil
-	}
-
-	contentType := resp.Header.Get("Content-Type")
-	parsedBody := parseResponseBody(contentType, body)
-	payload := toolPayload{
-		Status:      resp.StatusCode,
-		ContentType: contentType,
-		Body:        parsedBody,
-	}
-	return toolResult(payload, resp.StatusCode < 200 || resp.StatusCode >= 300), nil
+	httpReq = httpReq.WithContext(context.WithValue(httpReq.Context(), mcpInvocationKey{}, call))
+	c.dispatch(response, httpReq)
+	return call.result, nil
 }
 
 func decodeArguments(req *mcp.CallToolRequest) (map[string]any, error) {
@@ -89,7 +80,7 @@ func decodeArguments(req *mcp.CallToolRequest) (map[string]any, error) {
 		return map[string]any{}, nil
 	}
 	var args map[string]any
-	if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+	if err := decodeJSONValue(req.Params.Arguments, &args); err != nil {
 		return nil, fmt.Errorf("decode arguments: %w", err)
 	}
 	if args == nil {
@@ -98,53 +89,79 @@ func decodeArguments(req *mcp.CallToolRequest) (map[string]any, error) {
 	return args, nil
 }
 
+func (c *Catalog) baseURL(op *Operation) *url.URL {
+	if op.hasServerOverride {
+		return op.serverOverride
+	}
+	return c.BaseURL
+}
+
+func (c *Catalog) hasRequestOverrides(op *Operation) bool {
+	return c.cfg.BeforeRequest != nil || len(c.cfg.StaticHeaders) > 0 || len(c.cfg.ForwardHeaders) > 0 || c.cfg.UseSecurityDefaults || c.baseURL(op).RawQuery != ""
+}
+
 func (c *Catalog) buildHTTPRequest(ctx context.Context, op *Operation, args map[string]any) (*http.Request, error) {
-	if c.BaseURL == nil {
+	if c.baseURL(op) == nil {
 		return nil, errorsNoBaseURL(c.specServers)
 	}
 
-	u := cloneURL(c.BaseURL)
-	rawPath, err := c.operationRawPath(op, args)
+	u := cloneURL(c.baseURL(op))
+	rawPath, err := operationRawPath(op, args)
 	if err != nil {
 		return nil, err
 	}
 	setJoinedPath(u, rawPath)
 
-	query := u.Query()
+	requireArguments := !c.cfg.DisableToolEnforcement && !c.hasRequestOverrides(op)
+	query := make(url.Values)
+	for name, values := range u.Query() {
+		for _, value := range values {
+			query.Add(name, url.QueryEscape(value))
+		}
+	}
 	headers := make(http.Header)
 	var cookies []*http.Cookie
 
 	for _, param := range op.Parameters {
-		group, ok, err := argumentGroup(args, param.In)
+		group, err := argumentGroup(args, param.In)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			if param.Required {
-				return nil, fmt.Errorf("missing required %s parameter %q", param.In, param.Name)
-			}
-			continue
-		}
 		value, ok := group[param.Name]
-		if !ok || value == nil {
-			if param.Required {
+		if !ok || (value == nil && !isJSONContentType(param.contentType)) {
+			if param.Required && requireArguments {
 				return nil, fmt.Errorf("missing required %s parameter %q", param.In, param.Name)
 			}
 			continue
 		}
 
+		if param.contentType != "" && !isJSONContentType(param.contentType) {
+			if _, ok := value.(string); !ok {
+				return nil, fmt.Errorf("parameter %q requires a codec for %s", param.Name, param.contentType)
+			}
+		}
 		switch param.In {
 		case openapi3.ParameterInQuery:
 			addQueryParam(query, param, value)
 		case openapi3.ParameterInHeader:
 			headers.Set(param.Name, serializeParameterValue(param, value))
 		case openapi3.ParameterInCookie:
-			cookies = append(cookies, &http.Cookie{Name: param.Name, Value: serializeParameterValue(param, value)})
+			switch value.(type) {
+			case []any, map[string]any:
+				if param.contentType == "" && param.Explode {
+					return nil, fmt.Errorf("exploded array or object cookie %q has no portable OpenAPI serialization", param.Name)
+				}
+			}
+			cookie := &http.Cookie{Name: param.Name, Value: serializeParameterValue(param, value)}
+			if err := cookie.Valid(); err != nil {
+				return nil, fmt.Errorf("cannot serialize cookie %q: %w", param.Name, err)
+			}
+			cookies = append(cookies, cookie)
 		}
 	}
-	u.RawQuery = query.Encode()
+	u.RawQuery = encodedQuery(query)
 
-	body, contentType, err := requestBody(op, args)
+	body, contentType, err := requestBody(op, args, !c.cfg.DisableToolEnforcement && c.cfg.BeforeRequest == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -152,11 +169,7 @@ func (c *Catalog) buildHTTPRequest(ctx context.Context, op *Operation, args map[
 	if err != nil {
 		return nil, err
 	}
-	for name, values := range headers {
-		for _, value := range values {
-			httpReq.Header.Add(name, value)
-		}
-	}
+	httpReq.Header = headers
 	for _, cookie := range cookies {
 		httpReq.AddCookie(cookie)
 	}
@@ -174,46 +187,6 @@ func errorsNoBaseURL(specServers []string) error {
 		return fmt.Errorf("no BaseURL configured and the OpenAPI spec has no absolute server URL")
 	}
 	return fmt.Errorf("no BaseURL configured and no absolute OpenAPI server URL is usable: %s", strings.Join(specServers, ", "))
-}
-
-func (c *Catalog) operationRawPath(op *Operation, args map[string]any) (string, error) {
-	pathArgs, _, err := argumentGroup(args, openapi3.ParameterInPath)
-	if err != nil {
-		return "", err
-	}
-	rawPath := op.Path
-	for _, param := range op.Parameters {
-		if param.In != openapi3.ParameterInPath {
-			continue
-		}
-		value, ok := pathArgs[param.Name]
-		if !ok || value == nil {
-			return "", fmt.Errorf("missing required path parameter %q", param.Name)
-		}
-		rawPath = strings.ReplaceAll(rawPath, "{"+param.Name+"}", url.PathEscape(scalarToString(value)))
-	}
-	if strings.Contains(rawPath, "{") || strings.Contains(rawPath, "}") {
-		return "", fmt.Errorf("path %q still contains unresolved template variables", op.Path)
-	}
-	return rawPath, nil
-}
-
-func setJoinedPath(u *url.URL, operationRawPath string) {
-	basePath := u.EscapedPath()
-	if basePath == "/" {
-		basePath = ""
-	}
-	rawPath := strings.TrimRight(basePath, "/") + "/" + strings.TrimLeft(operationRawPath, "/")
-	if rawPath == "" {
-		rawPath = "/"
-	}
-	if decoded, err := url.PathUnescape(rawPath); err == nil {
-		u.Path = decoded
-		u.RawPath = rawPath
-		return
-	}
-	u.Path = rawPath
-	u.RawPath = ""
 }
 
 // checkArgumentNames refuses arguments the tool does not take. Without it, a parameter passed outside its group, such
@@ -264,44 +237,16 @@ func describeArguments(op *Operation, groups map[string][]string) string {
 	return strings.Join(names, ", ")
 }
 
-func argumentGroup(args map[string]any, name string) (map[string]any, bool, error) {
+func argumentGroup(args map[string]any, name string) (map[string]any, error) {
 	raw, ok := args[name]
 	if !ok || raw == nil {
-		return map[string]any{}, false, nil
+		return nil, nil
 	}
 	group, ok := raw.(map[string]any)
 	if !ok {
-		return nil, false, fmt.Errorf("argument group %q must be an object", name)
+		return nil, fmt.Errorf("argument group %q must be an object", name)
 	}
-	return group, true, nil
-}
-
-func requestBody(op *Operation, args map[string]any) (io.Reader, string, error) {
-	if op.RequestBody == nil {
-		return nil, "", nil
-	}
-	raw, hasBody := args["body"]
-	if !hasBody || raw == nil {
-		if op.RequestBody.Required {
-			return nil, "", fmt.Errorf("missing required request body")
-		}
-		return nil, "", nil
-	}
-	if op.RequestBody.MediaType == "" {
-		return nil, "", fmt.Errorf("operation %s %s does not have a supported JSON or form request body media type", op.Method, op.Path)
-	}
-	if op.RequestBody.MediaType == "application/x-www-form-urlencoded" {
-		data, err := encodeFormBody(raw)
-		if err != nil {
-			return nil, "", err
-		}
-		return strings.NewReader(data.Encode()), op.RequestBody.MediaType, nil
-	}
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode JSON request body: %w", err)
-	}
-	return bytes.NewReader(data), op.RequestBody.MediaType, nil
+	return group, nil
 }
 
 func applyHeaders(req *http.Request, headers http.Header) {
@@ -311,135 +256,6 @@ func applyHeaders(req *http.Request, headers http.Header) {
 			req.Header.Add(name, value)
 		}
 	}
-}
-
-func encodeFormBody(raw any) (url.Values, error) {
-	object, ok := raw.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("form request body must be an object")
-	}
-	values := make(url.Values)
-	keys := sortedMapKeys(object)
-	for _, key := range keys {
-		value := object[key]
-		switch v := value.(type) {
-		case []any:
-			for _, item := range v {
-				values.Add(key, scalarToString(item))
-			}
-		default:
-			values.Set(key, scalarToString(value))
-		}
-	}
-	return values, nil
-}
-
-func addQueryParam(values url.Values, param Parameter, value any) {
-	switch v := value.(type) {
-	case []any:
-		if param.Style == "spaceDelimited" {
-			values.Set(param.Name, joinValues(v, " "))
-			return
-		}
-		if param.Style == "pipeDelimited" {
-			values.Set(param.Name, joinValues(v, "|"))
-			return
-		}
-		if param.Style == "form" && param.Explode {
-			for _, item := range v {
-				values.Add(param.Name, scalarToString(item))
-			}
-			return
-		}
-		values.Set(param.Name, joinValues(v, ","))
-	case map[string]any:
-		keys := sortedMapKeys(v)
-		if param.Style == "form" && param.Explode {
-			for _, key := range keys {
-				values.Add(key, scalarToString(v[key]))
-			}
-			return
-		}
-		parts := make([]any, 0, len(keys)*2)
-		for _, key := range keys {
-			parts = append(parts, key, v[key])
-		}
-		values.Set(param.Name, joinValues(parts, ","))
-	default:
-		values.Set(param.Name, scalarToString(value))
-	}
-}
-
-func serializeParameterValue(param Parameter, value any) string {
-	switch v := value.(type) {
-	case []any:
-		return joinValues(v, ",")
-	case map[string]any:
-		keys := sortedMapKeys(v)
-		parts := make([]any, 0, len(keys)*2)
-		for _, key := range keys {
-			parts = append(parts, key, v[key])
-		}
-		return joinValues(parts, ",")
-	default:
-		return scalarToString(value)
-	}
-}
-
-func joinValues(values []any, separator string) string {
-	parts := make([]string, 0, len(values))
-	for _, value := range values {
-		parts = append(parts, scalarToString(value))
-	}
-	return strings.Join(parts, separator)
-}
-
-func sortedMapKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for key := range m {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func scalarToString(value any) string {
-	switch v := value.(type) {
-	case string:
-		return v
-	case json.Number:
-		return v.String()
-	case bool:
-		return strconv.FormatBool(v)
-	case float64:
-		return strconv.FormatFloat(v, 'f', -1, 64)
-	case float32:
-		return strconv.FormatFloat(float64(v), 'f', -1, 32)
-	default:
-		return fmt.Sprint(v)
-	}
-}
-
-func parseResponseBody(contentType string, data []byte) any {
-	if len(data) == 0 {
-		return nil
-	}
-	if isJSONContentType(contentType) {
-		var body any
-		if err := json.Unmarshal(data, &body); err == nil {
-			return body
-		}
-	}
-	return string(data)
-}
-
-func isJSONContentType(contentType string) bool {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		mediaType = contentType
-	}
-	return mediaType == "application/json" ||
-		(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json"))
 }
 
 func toolError(status int, contentType string, message string) *mcp.CallToolResult {
