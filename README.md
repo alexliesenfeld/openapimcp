@@ -148,6 +148,34 @@ original request and response writer. With a remote upstream, the MCP proxy
 performs validation locally. The marker stays in the Go process. The
 [runnable example](examples/basic/main.go) shows both entry points.
 
+### Tool annotations
+
+Each tool carries the MCP tool annotations `readOnlyHint`,
+`destructiveHint`, `idempotentHint` and `openWorldHint`. They follow from
+the HTTP method, and `x-mcp` can set each of them for one operation:
+
+```yaml
+x-mcp:
+  tool: true
+  readOnly: false   # a GET that changes data
+  openWorld: true   # an operation that reaches systems outside the API
+```
+
+| Key | Annotation | Default |
+| --- | --- | --- |
+| `readOnly` | `readOnlyHint` | `true` for GET, HEAD, OPTIONS, QUERY and TRACE, otherwise `false` |
+| `destructive` | `destructiveHint` | the opposite of `readOnly` |
+| `idempotent` | `idempotentHint` | `true` when read-only, or for PUT and DELETE |
+| `openWorld` | `openWorldHint` | `false`: an operation works on the API's own data |
+
+`destructive` and `idempotent` default from the effective `readOnly`, so
+`readOnly: true` on a POST also makes it non-destructive and idempotent.
+A value that is not a boolean fails catalog loading. Clients may decide on
+annotations, for example whether a call needs a person's approval, so
+setting `readOnly: true` on a method that writes is a decision about
+permissions.
+
+
 ## Filtering
 
 Use `Config.Filter` to narrow the operations marked with `x-mcp.tool: true`.

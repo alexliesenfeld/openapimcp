@@ -19,6 +19,16 @@ type mcpSettings struct {
 	Tool             bool
 	MaxResponseBytes int64
 	Overlay          json.RawMessage
+	Labels           toolLabels
+}
+
+// toolLabels are the tool annotations an operation sets in x-mcp. A nil field
+// keeps the default that toolAnnotations derives from the HTTP method.
+type toolLabels struct {
+	ReadOnly    *bool
+	Destructive *bool
+	Idempotent  *bool
+	OpenWorld   *bool
 }
 
 func operationSettings(raw any) (mcpSettings, error) {
@@ -49,6 +59,25 @@ func operationSettings(raw any) (mcpSettings, error) {
 		if value == nil || json.Unmarshal(data, &settings.MaxResponseBytes) != nil {
 			return settings, fmt.Errorf("maxResponseBytes must be a positive integer")
 		}
+	}
+	for _, label := range []struct {
+		name   string
+		target **bool
+	}{
+		{"readOnly", &settings.Labels.ReadOnly},
+		{"destructive", &settings.Labels.Destructive},
+		{"idempotent", &settings.Labels.Idempotent},
+		{"openWorld", &settings.Labels.OpenWorld},
+	} {
+		value, present := fields[label.name]
+		if !present {
+			continue
+		}
+		enabled, ok := value.(bool)
+		if !ok {
+			return settings, fmt.Errorf("%s must be a boolean", label.name)
+		}
+		*label.target = &enabled
 	}
 	if value, present := fields["overlay"]; present {
 		data, err := json.Marshal(value)

@@ -37,6 +37,7 @@ type Operation struct {
 	contracts             toolContracts
 	route                 routers.Route
 	responseLimit         int64
+	labels                toolLabels
 	removedProperties     removedProperties
 	restRequest           *Operation
 	ToolName              string
@@ -188,6 +189,7 @@ func (b *operationBuilder) build(path, method string, item *openapi3.PathItem, o
 	op := b.toolDefinition(path, method, effective)
 	op.setServerOverride(b.cfg, item.Servers, effective.Servers)
 	op.responseLimit = settings.MaxResponseBytes
+	op.labels = settings.Labels
 	op.removedProperties = removed
 
 	if b.cfg.DisableToolEnforcement {

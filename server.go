@@ -27,7 +27,7 @@ func NewServer(ctx context.Context, cfg Config) (*mcp.Server, error) {
 			Description:  op.Description,
 			InputSchema:  op.InputSchema,
 			OutputSchema: op.OutputSchema,
-			Annotations:  toolAnnotations(op.Method, op.Title),
+			Annotations:  toolAnnotations(op.Method, op.Title, op.labels),
 		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return catalog.callOperation(ctx, op, req)
 		})
@@ -36,17 +36,27 @@ func NewServer(ctx context.Context, cfg Config) (*mcp.Server, error) {
 	return server, nil
 }
 
-func toolAnnotations(method string, title string) *mcp.ToolAnnotations {
-	readOnly := method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions || method == "QUERY" || method == http.MethodTrace
-	openWorld := true
-	destructive := !readOnly
+// toolAnnotations derives a tool's annotations from its HTTP method, unless
+// the operation's x-mcp sets them. An API operation works on the API's own
+// data, so it is not open world unless x-mcp says so.
+func toolAnnotations(method string, title string, labels toolLabels) *mcp.ToolAnnotations {
+	readOnly := labelOr(labels.ReadOnly, method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions || method == "QUERY" || method == http.MethodTrace)
+	destructive := labelOr(labels.Destructive, !readOnly)
+	openWorld := labelOr(labels.OpenWorld, false)
 	return &mcp.ToolAnnotations{
 		Title:           title,
 		ReadOnlyHint:    readOnly,
-		IdempotentHint:  readOnly || method == http.MethodPut || method == http.MethodDelete,
+		IdempotentHint:  labelOr(labels.Idempotent, readOnly || method == http.MethodPut || method == http.MethodDelete),
 		OpenWorldHint:   &openWorld,
 		DestructiveHint: &destructive,
 	}
+}
+
+func labelOr(label *bool, fallback bool) bool {
+	if label == nil {
+		return fallback
+	}
+	return *label
 }
 
 type forwardedHeadersContextKey struct{}

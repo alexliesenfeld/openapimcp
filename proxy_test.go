@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1191,7 +1192,7 @@ func TestToolAnnotationsByHTTPMethod(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.method, func(t *testing.T) {
-			annotations := toolAnnotations(tt.method, "title")
+			annotations := toolAnnotations(tt.method, "title", toolLabels{})
 			if annotations.Title != "title" {
 				t.Fatalf("Title = %q, want title", annotations.Title)
 			}
@@ -1204,10 +1205,99 @@ func TestToolAnnotationsByHTTPMethod(t *testing.T) {
 			if annotations.DestructiveHint == nil || *annotations.DestructiveHint != tt.destructive {
 				t.Fatalf("DestructiveHint = %v, want %v", annotations.DestructiveHint, tt.destructive)
 			}
-			if annotations.OpenWorldHint == nil || !*annotations.OpenWorldHint {
-				t.Fatalf("OpenWorldHint = %v, want true", annotations.OpenWorldHint)
+			if annotations.OpenWorldHint == nil || *annotations.OpenWorldHint {
+				t.Fatalf("OpenWorldHint = %v, want false", annotations.OpenWorldHint)
 			}
 		})
+	}
+}
+
+func TestToolAnnotationsFromXMCP(t *testing.T) {
+	ctx := context.Background()
+	spec := `
+openapi: 3.1.0
+info:
+  title: Labels API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      x-mcp: {tool: true}
+      operationId: listPets
+      responses:
+        '200':
+          description: ok
+  /pets/reset:
+    get:
+      x-mcp: {tool: true, readOnly: false}
+      operationId: resetPets
+      responses:
+        '200':
+          description: ok
+  /pets/search:
+    post:
+      x-mcp: {tool: true, readOnly: true}
+      operationId: searchPets
+      responses:
+        '200':
+          description: ok
+  /pets/mail:
+    post:
+      x-mcp: {tool: true, destructive: false, idempotent: true, openWorld: true}
+      operationId: mailPets
+      responses:
+        '202':
+          description: accepted
+`
+	handler, err := NewHandler(ctx, Config{Spec: strings.NewReader(spec), BaseURL: mustParseURL(t, "https://api.example.test")})
+	if err != nil {
+		t.Fatalf("NewHandler() error = %v", err)
+	}
+	mcpServer := httptest.NewServer(handler)
+	defer mcpServer.Close()
+
+	session := connectMCP(t, ctx, mcpServer.URL)
+	defer session.Close()
+
+	tools, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+	type labels struct{ readOnly, destructive, idempotent, openWorld bool }
+	got := map[string]labels{}
+	for _, tool := range tools.Tools {
+		annotations := tool.Annotations
+		got[tool.Name] = labels{annotations.ReadOnlyHint, *annotations.DestructiveHint, annotations.IdempotentHint, *annotations.OpenWorldHint}
+	}
+	want := map[string]labels{
+		"listPets":   {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"resetPets":  {readOnly: false, destructive: true, idempotent: false, openWorld: false},
+		"searchPets": {readOnly: true, destructive: false, idempotent: true, openWorld: false},
+		"mailPets":   {readOnly: false, destructive: false, idempotent: true, openWorld: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("annotations = %+v, want %+v", got, want)
+	}
+}
+
+func TestToolAnnotationsInXMCPMustBeBooleans(t *testing.T) {
+	spec := `
+openapi: 3.1.0
+info:
+  title: Labels API
+  version: 1.0.0
+paths:
+  /pets:
+    get:
+      x-mcp: {tool: true, openWorld: "no"}
+      operationId: listPets
+      responses:
+        '200':
+          description: ok
+`
+	_, err := LoadCatalog(context.Background(), Config{Spec: strings.NewReader(spec)})
+	if err == nil || !strings.Contains(err.Error(), "openWorld must be a boolean") {
+		t.Fatalf("LoadCatalog() error = %v, want openWorld must be a boolean", err)
 	}
 }
 
